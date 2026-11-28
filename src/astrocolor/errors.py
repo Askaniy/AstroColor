@@ -5,6 +5,7 @@ The exceptions describe invalid dimensions, axes, uncertainties and filter
 lookups; the helpers emit warnings for recoverable data problems.
 """
 
+import os
 import warnings
 
 
@@ -13,6 +14,20 @@ def _name_suffix(name: object, *, prefix: str = ' for') -> str:
     if name is None:
         return ''
     return f'{prefix} "{name}"'
+
+
+# Attribute every warning to the first frame outside the package. Hard-coded
+# `stacklevel` values cannot do this reliably: the number of internal frames
+# depends on whether a subclass calls `super().__init__()` or a helper is
+# reached through another private method. Keep the raw `__file__` spelling so
+# the prefix matches the sibling modules' `co_filename` even when the package
+# is imported through a relative or symlinked path. `skip_file_prefixes`
+# requires Python 3.12, which is the minimum supported version.
+_WARNING_SKIP_PREFIXES = (os.path.dirname(__file__) + os.sep,)
+
+def _warn(message: str, category: type[Warning]) -> None:
+    """ Emits a warning attributed to the first frame outside the package. """
+    warnings.warn(message, category, skip_file_prefixes=_WARNING_SKIP_PREFIXES)
 
 
 # Errors
@@ -96,69 +111,79 @@ class FilterNetworkError(AstroColorError):
 # Warnings
 
 class ErasingCorrelationsWarning(UserWarning):
-    pass
+    """ The full covariance matrix was reduced to its diagonal. """
 
-def erasing_correlations_warning(name: object = None):
+def erasing_correlations_warning(name: object = None) -> None:
     msg = 'The full covariance matrix is not supported here. The diagonal is used to estimate errors'
-    warnings.warn(msg + _name_suffix(name) + '.', ErasingCorrelationsWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', ErasingCorrelationsWarning)
 
 class NonFiniteValuesWarning(UserWarning):
-    pass
+    """ Non-finite input values were replaced or removed. """
 
-def non_finite_values_warning(input: str, name: object = None, action: str = 'replaced with zeros'):
+def non_finite_values_warning(
+    input: str,
+    name: object = None,
+    action: str = 'replaced with zeros'
+) -> None:
     msg = f'Non-finite values detected in the {input} input have been {action}'
-    warnings.warn(msg + _name_suffix(name) + '.', NonFiniteValuesWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', NonFiniteValuesWarning)
 
 class NonFiniteScaleWarning(UserWarning):
-    pass
+    """ The display scaling factor is non-finite or produces non-finite results. """
 
-def non_finite_scale_warning(name: object = None):
+def non_finite_scale_warning(name: object = None) -> None:
     msg = 'The display scaling factor is non-finite or produces non-finite results'
-    warnings.warn(msg + _name_suffix(name) + '.', NonFiniteScaleWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', NonFiniteScaleWarning)
 
 class MissingDerivativeWarning(UserWarning):
-    pass
+    """ A transfer function has no analytic derivative, so display uncertainty is unavailable. """
 
-def missing_derivative_warning(function: str, name: object = None):
+def missing_derivative_warning(function: str, name: object = None) -> None:
     msg = f'{function} does not provide an analytic derivative; the display uncertainty is unavailable'
-    warnings.warn(msg + _name_suffix(name) + '.', MissingDerivativeWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', MissingDerivativeWarning)
 
 class UncertaintyLossWarning(UserWarning):
-    pass
+    """ The uncertainty was dropped or degraded by an operation. """
 
 def uncertainty_loss_warning(operation: str, name: object = None) -> None:
     msg = f'The uncertainty is not propagated through {operation}; the result has incomplete or no uncertainty'
-    warnings.warn(msg + _name_suffix(name) + '.', UncertaintyLossWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', UncertaintyLossWarning)
 
 class SpatialAxisWarning(UserWarning):
-    pass
+    """ The spatial (brightness) axis is empty or degenerate. """
 
-def empty_spatial_axis_warning(name: object = None):
+def empty_spatial_axis_warning(name: object = None) -> None:
     msg = f'No spectral distribution data{_name_suffix(name)}. Spectrum stub object was created.'
-    warnings.warn(msg, SpatialAxisWarning, stacklevel=2)
+    _warn(msg, SpatialAxisWarning)
 
-def zero_brightness_warning(name: object = None):
+def zero_brightness_warning(name: object = None) -> None:
     msg = 'A division-by-zero error occurred in the calculations due to the zero brightness'
-    warnings.warn(msg + _name_suffix(name, prefix=' of object') + '.', SpatialAxisWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name, prefix=' of object') + '.', SpatialAxisWarning)
 
 class SpectralAxisWarning(UserWarning):
-    pass
+    """ The spectral axis is unsorted, duplicated, empty, or does not overlap the requested range. """
 
-def unsorted_wavelengths_warning(name: object = None):
+def unsorted_wavelengths_warning(name: object = None) -> None:
     msg = 'Wavelengths are not strictly increasing; the spectral axis was sorted before resampling'
-    warnings.warn(msg + _name_suffix(name) + '.', SpectralAxisWarning, stacklevel=3)
+    _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
-def duplicate_wavelengths_warning(name: object = None):
+def duplicate_wavelengths_warning(name: object = None) -> None:
     msg = 'Duplicate wavelengths detected; resampling will merge the corresponding points'
-    warnings.warn(msg + _name_suffix(name) + '.', SpectralAxisWarning, stacklevel=3)
+    _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
-def empty_spectral_axis_warning(name: object = None):
+def empty_spectral_axis_warning(name: object = None) -> None:
     msg = f'No wavelength data{_name_suffix(name)}. Spectrum stub object was created.'
-    warnings.warn(msg, SpectralAxisWarning, stacklevel=2)
+    _warn(msg, SpectralAxisWarning)
 
-def empty_spectral_intersection_warning(nm0: int, nm1: int, start: int, end: int, name: object = None):
+def empty_spectral_intersection_warning(
+    nm0: int,
+    nm1: int,
+    start: int,
+    end: int,
+    name: object = None
+) -> None:
     msg = f'The requested wavelength range [{start} ... {end}] lies outside the range [{nm0} ... {nm1}]! An empty result returned'
-    warnings.warn(msg + _name_suffix(name) + '.', SpectralAxisWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
 def empty_spectral_intersection_operator_warning(
     operation_name: str,
@@ -171,22 +196,21 @@ def empty_spectral_intersection_operator_warning(
         name1 = 'the first one'
     if name2 is None:
         name2 = 'the second one'
-    warnings.warn(
+    _warn(
         f'''
         There is no intersection between the spectra for the element-wise operation "{operation_name}":
         "{name1}" ends on {end} nm and "{name2}" starts on {start} nm. Stub object was created.
         ''',
         SpectralAxisWarning,
-        stacklevel=2
     )
 
 class PhaseFunctionWarning(UserWarning):
-    pass
+    """ A phase function was invalid or unsupported. """
 
 def invalid_phase_function_warning(count: int, name: object = None) -> None:
     msg = f'Invalid number of `phase_function` arguments: {count} (should be 2 or 3)'
-    warnings.warn(msg + _name_suffix(name) + '.', PhaseFunctionWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', PhaseFunctionWarning)
 
 def unsupported_phase_function_warning(model_name: str, name: object = None) -> None:
     msg = f'Phase function model "{model_name}" is not supported'
-    warnings.warn(msg + _name_suffix(name) + '.', PhaseFunctionWarning, stacklevel=2)
+    _warn(msg + _name_suffix(name) + '.', PhaseFunctionWarning)
