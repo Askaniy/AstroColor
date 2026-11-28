@@ -2,10 +2,11 @@ import os
 import urllib.error as urle
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from astrocolor import Filter
@@ -402,6 +403,82 @@ class TestFilterCacheConfig:
         assert fetch.call_count == 2
         np.testing.assert_allclose(first.mean_nm(), 920.)
         np.testing.assert_allclose(second.mean_nm(), 970.)
+
+
+class TestFilterCacheIntegrity:
+    """ Interrupted writes and malformed cache files must not be read silently. """
+
+    def test_interrupted_download_does_not_leave_a_cache_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """ A failed save must not leave a partial profile at the lookup path. """
+        folder = tmp_path / 'cache'
+        folder.mkdir()
+        xml_content = ET.fromstring(b'''<VOTABLE>
+            <RESOURCE type="results"><TABLE>
+                <PARAM name="WavelengthUnit" value="Nanometer"/>
+                <PARAM name="DetectorType" value="0"/>
+            </TABLE></RESOURCE>
+        </VOTABLE>''')
+        original_savetxt = np.savetxt
+
+        def failing_savetxt(file: TextIO, data: npt.ArrayLike, fmt: str = '%.18e') -> None:
+            original_savetxt(file, np.asarray(data)[:1], fmt=fmt)
+            raise OSError('disk full')
+
+        monkeypatch.setattr('astrocolor.filter_objects.np.savetxt', failing_savetxt)
+        with (
+            Config.override(cached_filters_folder=folder, allow_internet_access=True),
+            patch('astrocolor.filter_objects.fetch_from_fps_raw', return_value=xml_content),
+            patch(
+                'astrocolor.filter_objects.get_profile',
+                return_value=(np.arange(500., 551., 10.), np.array([0., 1., 1., 1., 1., 0.])),
+            ),
+            pytest.raises(OSError, match='disk full'),
+        ):
+            _ = Filter.get('CacheTest/Interrupted')
+
+        facility_folder = folder / 'CacheTest'
+        assert list(facility_folder.iterdir()) == []
+
+    def test_downloaded_profile_is_read_back_from_cache(self, tmp_path: Path):
+        """ The atomic write must leave a file that the loader can read again. """
+        folder = tmp_path / 'cache'
+        folder.mkdir()
+        xml_content = ET.fromstring(b'''<VOTABLE>
+            <RESOURCE type="results"><TABLE>
+                <PARAM name="WavelengthUnit" value="Nanometer"/>
+                <PARAM name="DetectorType" value="0"/>
+            </TABLE></RESOURCE>
+        </VOTABLE>''')
+        with (
+            Config.override(cached_filters_folder=folder, allow_internet_access=True),
+            patch('astrocolor.filter_objects.fetch_from_fps_raw', return_value=xml_content),
+            patch(
+                'astrocolor.filter_objects.get_profile',
+                return_value=(np.arange(500., 551., 10.), np.array([0., 1., 1., 1., 1., 0.])),
+            ),
+        ):
+            downloaded = Filter.get('CacheTest/RoundTrip')
+
+        with Config.override(cached_filters_folder=folder, allow_internet_access=False):
+            cached = Filter.get('CacheTest/RoundTrip')
+        np.testing.assert_allclose(cached.spectral_dist, downloaded.spectral_dist)
+
+    def test_single_column_cache_file_raises_clear_error(self, tmp_path: Path):
+        """ A truncated cache file is reported with its path instead of an IndexError. """
+        folder = tmp_path / 'cache'
+        facility_folder = folder / 'CacheTest'
+        facility_folder.mkdir(parents=True)
+        _ = (facility_folder / 'Broken.txt').write_text('500.0\n510.0\n')
+
+        with (
+            Config.override(cached_filters_folder=folder),
+            pytest.raises(ValueError, match='must contain exactly two columns'),
+        ):
+            _ = Filter.get('CacheTest/Broken')
 
 
 class TestFilterLookupPriority:

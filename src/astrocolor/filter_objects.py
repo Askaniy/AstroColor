@@ -10,6 +10,7 @@ from collections.abc import Iterator, Sequence
 from copy import copy, deepcopy
 from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Self, cast, overload, override
 
 import numpy as np
@@ -628,6 +629,39 @@ class FilterSet(FilterObject, SpectralSet):
             yield self._get_filter(index)
 
 
+def _save_profile_atomic(
+    path: Path,
+    wavelength: npt.ArrayLike,
+    transmission: npt.ArrayLike,
+) -> None:
+    """
+    Writes a downloaded profile so a partial file never appears at `path`.
+
+    The data goes to a hidden temporary file in the same folder and replaces
+    `path` only after the write completes. The leading dot keeps a leftover
+    temporary file out of the `"{instrument_band}.*"` glob in `_cached_get()`.
+    """
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode='w',
+            dir=path.parent,
+            prefix=f'.{path.name}.',
+            suffix='.tmp',
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            np.savetxt(
+                temporary_file,
+                np.column_stack([wavelength, transmission]),
+                fmt='%.3f\t%.6g',
+            )
+        _ = temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 @lru_cache(maxsize=128)
 def _cached_get(filter_id: str, config_key: _FilterCacheKey) -> 'Filter':
     """
@@ -657,9 +691,11 @@ def _cached_get(filter_id: str, config_key: _FilterCacheKey) -> 'Filter':
             break
 
     if local_path is not None:
-        profile = np.loadtxt(local_path).T
-        wl = cast(npt.NDArray[np.floating], profile[0])
-        sd = cast(npt.NDArray[np.floating], profile[1])
+        profile = np.loadtxt(local_path, ndmin=2)
+        if profile.shape[1] != 2:
+            raise ValueError(f'Filter profile "{local_path}" must contain exactly two columns.')
+        wl = cast(npt.NDArray[np.floating], profile[:, 0])
+        sd = cast(npt.NDArray[np.floating], profile[:, 1])
 
         # - Extension parsing
         extension = local_path.suffix[1:]
@@ -705,10 +741,10 @@ def _cached_get(filter_id: str, config_key: _FilterCacheKey) -> 'Filter':
             # Save to cache folder for future use
             cached_facility = filter_folders[-1] / facility
             cached_facility.mkdir(parents=True, exist_ok=True)
-            np.savetxt(
-                f'{cached_facility}/{instrument_band}.{extension}',
-                np.column_stack([wl, sd]),
-                fmt='%.3f\t%.6g',
+            _save_profile_atomic(
+                cached_facility / f'{instrument_band}.{extension}',
+                wl,
+                sd,
             )
         except FilterNetworkError:
             raise FilterNotFoundError(filter_id)
