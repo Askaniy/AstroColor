@@ -16,10 +16,10 @@ import numpy.typing as npt
 from .algebra import make_same_ndim
 from .config import Config
 from .core import (
-    BaseObject,
     Cube,
     Item,
     Set,
+    SpectralAxisObject,
     UncertaintyHandler,
     ValueHandler,
     spectral_dist_dtype,
@@ -37,7 +37,7 @@ from .filter_objects import FilterSet
 from .uncertainty import Uncertainty
 
 
-class PhotospectralObject(BaseObject):
+class PhotospectralObject(SpectralAxisObject):
     """
     Internal parent class for Photospectrum (1D), PhotospectralSet (2D) and PhotospectralCube (3D).
 
@@ -149,7 +149,7 @@ class PhotospectralObject(BaseObject):
     @override
     def _apply_element_wise_operation(
         self,
-        other: 'BaseObject',
+        other: 'SpectralAxisObject',
         value_handling: ValueHandler,
         uncertainty_handling: UncertaintyHandler
     ) -> 'PhotospectralObject':
@@ -185,7 +185,7 @@ class PhotospectralObject(BaseObject):
     @override
     def _apply_spectral_operation(
         self,
-        other: 'BaseObject',
+        other: 'SpectralAxisObject',
         value_handling: ValueHandler,
         uncertainty_handling: UncertaintyHandler
     ) -> 'PhotospectralObject':

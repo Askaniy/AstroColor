@@ -124,7 +124,7 @@ The first axis of `spectral_dist` is always the spectral, filter, or color-chann
 - **Filter** objects store normalized transmission profiles.
 - **Color** objects store exactly three color channels (RGB/XYZ), with optional spatial axes.
 
-Internal `Item`, `Set`, and `Cube` bases encode the 1D/2D/3D behaviour shared by the public classes.
+Internal `Item`, `Set`, and `Cube` bases encode the 1D/2D/3D behaviour shared by the spectral, photospectral and filter families. Color objects intentionally stay outside the spectral arithmetic, but implement the same dimensional metrics: `ndim`, `spectral_size`, `spatial_shape` and `spatial_size` (the number of spectra or pixels).
 
 
 ## Arithmetic

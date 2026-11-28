@@ -8,6 +8,7 @@ import pytest
 
 import astrocolor as ac
 from astrocolor.errors import (
+    InconsistentDimensionError,
     InvalidColorChannelsError,
     MissingDerivativeWarning,
     NegativeStandardDeviationError,
@@ -97,6 +98,125 @@ class TestColorBasics:
         color1 = color0.to_color_system(rgb)
         color2 = color1.to_color_system(rgb_)
         np.testing.assert_allclose(color1.spectral_dist, color2.spectral_dist, rtol=1e-13)
+
+
+class TestDimensionalContract:
+    """ Color objects share the dimensional metrics of the spectral families. """
+
+    def test_point_metrics(self):
+        color = ac.ColorPoint([1., 2., 3.])
+        assert color.ndim == 1
+        assert color.spectral_size == 3
+        assert color.spatial_shape == ()
+        assert color.spatial_size == 1
+
+    def test_line_metrics(self):
+        line = ac.ColorLine(np.ones((3, 4)))
+        assert line.ndim == 2
+        assert line.spectral_size == 3
+        assert line.spatial_shape == (4,)
+        assert line.spatial_size == 4
+
+    def test_image_metrics(self):
+        image = ac.ColorImage(np.ones((3, 4, 5)))
+        assert image.ndim == 3
+        assert image.spectral_size == 3
+        assert image.spatial_shape == (4, 5)
+        assert image.spatial_size == 20
+        assert image.width == 4
+        assert image.height == 5
+
+    def test_point_is_promoted_to_line_with_channel_axis_first(self):
+        line = ac.ColorLine([1., 2., 3.])
+        assert line.spectral_dist.shape == (3, 1)
+        assert line.ndim == 2
+        assert line.spatial_shape == (1,)
+        assert line.spatial_size == 1
+
+    def test_point_and_line_are_promoted_to_image_with_channel_axis_first(self):
+        from_point = ac.ColorImage([1., 2., 3.])
+        assert from_point.spectral_dist.shape == (3, 1, 1)
+        assert from_point.spatial_shape == (1, 1)
+
+        from_line = ac.ColorImage(np.ones((3, 4)))
+        assert from_line.spectral_dist.shape == (3, 4, 1)
+        assert from_line.spatial_shape == (4, 1)
+
+    def test_promotion_reshapes_uncertainty(self):
+        std = np.array([0.1, 0.2, 0.3])
+
+        line = ac.ColorLine([1., 2., 3.], std)
+        assert line.standard_deviation is not None
+        assert line.standard_deviation.shape == (3, 1)
+        np.testing.assert_allclose(line.standard_deviation[:, 0], std)
+
+        image = ac.ColorImage([1., 2., 3.], std)
+        assert image.standard_deviation is not None
+        assert image.standard_deviation.shape == (3, 1, 1)
+
+    def test_line_is_promoted_to_image_with_uncertainty(self):
+        std = np.full((3, 4), 0.1)
+        image = ac.ColorImage(np.ones((3, 4)), std)
+        assert image.spectral_dist.shape == (3, 4, 1)
+        assert image.standard_deviation is not None
+        assert image.standard_deviation.shape == (3, 4, 1)
+        np.testing.assert_allclose(image.standard_deviation[:, :, 0], std)
+
+        covariance = np.repeat(np.eye(3)[:, :, np.newaxis] * 0.01, 4, axis=2)
+        image = ac.ColorImage(np.ones((3, 4)), covariance)
+        assert image.uncertainty is not None
+        assert image.uncertainty.is_covariance
+        assert image.uncertainty.covariance_input().shape == (3, 3, 4, 1)
+        np.testing.assert_allclose(
+            image.uncertainty.covariance_input()[:, :, :, 0], covariance
+        )
+
+    def test_promotion_keeps_a_shared_covariance_shared(self):
+        covariance = np.array([
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.16],
+        ])
+        image = ac.ColorImage(np.ones((3, 4)), covariance)
+        assert image.uncertainty is not None
+        assert image.uncertainty.is_covariance
+        assert image.uncertainty.nbytes == covariance.nbytes
+        np.testing.assert_allclose(image.uncertainty.covariance_input(), covariance)
+
+    def test_dimension_mismatch_is_rejected(self):
+        with pytest.raises(
+            InconsistentDimensionError,
+            match=r'\(2\) differs from the expected one \(1\)',
+        ):
+            _ = ac.ColorPoint(np.ones((3, 2)))
+        with pytest.raises(
+            InconsistentDimensionError,
+            match=r'\(3\) differs from the expected one \(2\)',
+        ):
+            _ = ac.ColorLine(np.ones((3, 2, 2)))
+        with pytest.raises(
+            InconsistentDimensionError,
+            match=r'\(4\) differs from the expected one \(3\)',
+        ):
+            _ = ac.ColorImage(np.ones((3, 2, 2, 2)))
+
+    def test_spatial_size_replaces_size(self):
+        line = ac.ColorLine(np.ones((3, 4)))
+        image = ac.ColorImage(np.ones((3, 4, 5)))
+        assert not hasattr(line, 'size')
+        assert not hasattr(image, 'size')
+
+    def test_repr_reports_dimensions_and_color_system(self):
+        color = ac.ColorPoint([1., 2., 3.], name='point')
+        text = repr(color)
+        assert text.startswith('ColorPoint(')
+        assert "name = 'point'" in text
+        assert '3 spectral data points' in text
+        assert 'color_system = ColorSystem(' in text
+        assert 'spectral_dist = [1.000, 2.000, 3.000]' in text
+
+        image = ac.ColorImage(np.ones((3, 2, 4)), name='image')
+        assert '3 spectral × (2 × 4) spatial data points' in repr(image)
 
 
 class TestNonFiniteValues:

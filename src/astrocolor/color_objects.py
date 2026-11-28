@@ -25,7 +25,7 @@ objects; the uncertainty is validated independently.
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from time import monotonic
-from typing import Self, TypeVar, cast, overload, override
+from typing import ClassVar, Self, TypeVar, cast, overload, override
 
 import numpy as np
 import numpy.typing as npt
@@ -39,7 +39,9 @@ from .color_standards import (
     xyz_color_system,
 )
 from .config import Config
+from .core import DimensionalObject
 from .errors import (
+    InconsistentDimensionError,
     InvalidColorChannelsError,
     missing_derivative_warning,
     non_finite_scale_warning,
@@ -113,7 +115,7 @@ def _replace_non_finite_values(
 # can only store hyperspectral objects of its own dimension.
 DimensionallyCorrectType = TypeVar('DimensionallyCorrectType', bound='SpectralObject | PhotospectralObject')
 
-class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject]:
+class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject](DimensionalObject):
     """
     This class stores a linear color brightness array (`self.spectral_dist`),
     its `uncertainty`, the corresponding color system, and provides conversion
@@ -121,7 +123,9 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
 
     The brightness array is required to be of length 3 along the first axis.
     The indices correspond to the three channels of `color_system` (RGB, XYZ,
-    or another supported system).
+    or another supported system). The remaining axes are spatial, so the
+    dimensional metrics are shared with the spectral families: `ndim` is 1, 2
+    or 3, `spectral_size` is 3 and `spatial_shape` describes the pixels.
 
     `spectral_dist` is always linear, including when the constructor receives
     gamma-corrected values. Use `render()` or `to_html()` for display output.
@@ -160,6 +164,8 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         Raises:
         - `InvalidColorChannelsError`: if the first axis does not contain
           exactly three color channels.
+        - `InconsistentDimensionError`: if the stored data does not match the
+          dimension declared by the concrete class.
         - `InconsistentUncertaintySizeError`, `InconsistentUncertaintyShapeError`,
           `NegativeStandardDeviationError`, `NegativeVarianceError`,
           `NonFiniteCovarianceError`: if the uncertainty input is invalid.
@@ -198,20 +204,43 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         self.uncertainty: Uncertainty | None = uncertainty_obj
         self.name: object = name
         self._color_system: ColorSystem = color_system
+        self._normalize_dimensions()
 
-    @property
-    def covariance_matrix(self) -> npt.NDArray[np.floating] | None:
-        """ Returns the full covariance matrix, materialized on access. """
-        if self.uncertainty is None:
-            return None
-        return self.uncertainty.covariance_matrix
+    def _normalize_dimensions(self) -> None:
+        """
+        Promotes lower-dimensional input and validates the class dimension.
 
-    @property
-    def standard_deviation(self) -> npt.NDArray[np.floating] | None:
-        """ Returns standard deviations, or None if there is no uncertainty. """
-        if self.uncertainty is None:
-            return None
-        return self.uncertainty.standard_deviation
+        Missing spatial axes are appended as singleton dimensions, so a point
+        becomes a line or an image with the channel axis still first, and a
+        line becomes an image with a singleton spatial axis. Appending keeps
+        the result a view. `np.atleast_2d`/`np.atleast_3d` would instead put
+        the channel axis of a `(3,)` point second (`(1, 3)` and `(1, 3, 1)`).
+
+        The dimension is validated before the uncertainty is reshaped, so an
+        input with the wrong dimension fails before that extra work.
+        Subclasses may override this method only for a different promotion
+        rule.
+        """
+        ndim = self.ndim
+        values = self.spectral_dist
+        if ndim is not NotImplemented and values.ndim != ndim:
+            if values.ndim > ndim:
+                raise InconsistentDimensionError(ndim, values.ndim, self.name)
+            values = values[(...,) + (np.newaxis,) * (ndim - values.ndim)]
+            self.spectral_dist = values
+        if (
+            self.uncertainty is not None
+            and self.uncertainty.spatial_shape != values.shape[1:]
+        ):
+            # Perf: skip `reshape_spatial` when promotion did not change the
+            # spatial shape (the common ColorLine/ColorImage case). This avoids
+            # a new `Uncertainty` wrapper; ColorLine with std: 19.0 -> 15.7 µs.
+            self.uncertainty = self.uncertainty.reshape_spatial(values.shape[1:])
+
+    @override
+    def _repr_data_config(self) -> dict[str, str]:
+        """ Adds the color system to the common string representation. """
+        return {'color_system': repr(self.color_system)} | super()._repr_data_config()
 
     @classmethod
     def from_spectral_data(cls, data: DimensionallyCorrectType) -> Self:
@@ -356,6 +385,8 @@ class ColorPoint(ColorObject[Spectrum | Photospectrum]):
     Use `render()` for display-ready values and uncertainty, or `to_html()` for a hexadecimal string.
     """
 
+    ndim: ClassVar[int] = 1
+
     def to_bit(
         self,
         bit: int,
@@ -378,33 +409,22 @@ class ColorLine(ColorObject[SpectralSet | PhotospectralSet]):
     """
     Class to work with a line of three color channels.
     Stores linear brightness values in the `spectral_dist` attribute, numpy array of shape (3, X).
+    A single color point is promoted to a line of one pixel.
     Use `render()` for display-ready values and their uncertainty.
     """
 
-    def __init__(self, *args, **kwargs):  # pyright: ignore[reportUnknownParameterType, reportMissingParameterType]
-        super().__init__(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]
-        self.spectral_dist: npt.NDArray[np.floating] = np.atleast_2d(self.spectral_dist) # interprets color points as lines
-        if self.uncertainty is not None:
-            self.uncertainty: Uncertainty | None = self.uncertainty.reshape_spatial(self.spectral_dist.shape[1:])
-
-    @property
-    def size(self) -> int:
-        """ Returns spatial axis length """
-        return cast(int, self.spectral_dist.shape[1])
+    ndim: ClassVar[int] = 2
 
 
 class ColorImage(ColorObject[SpectralCube | PhotospectralCube]):
     """
     Class to work with an image of three color channels.
     Stores linear brightness values in the `spectral_dist` attribute, numpy array of shape (3, X, Y).
+    A single color point or line is promoted to an image.
     Use `render()` for display-ready values and their uncertainty.
     """
 
-    def __init__(self, *args, **kwargs):  # pyright: ignore[reportUnknownParameterType, reportMissingParameterType]
-        super().__init__(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]
-        self.spectral_dist: npt.NDArray[np.floating] = np.atleast_3d(self.spectral_dist) # interprets color points and lines as images
-        if self.uncertainty is not None:
-            self.uncertainty: Uncertainty | None = self.uncertainty.reshape_spatial(self.spectral_dist.shape[1:])
+    ndim: ClassVar[int] = 3
 
     @override
     @classmethod
@@ -481,11 +501,6 @@ class ColorImage(ColorObject[SpectralCube | PhotospectralCube]):
     def height(self) -> int:
         """ Returns vertical spatial axis length """
         return cast(int, self.spectral_dist.shape[2])
-
-    @property
-    def size(self) -> int:
-        """ Returns the number of pixels """
-        return self.width * self.height
 
 
 @overload

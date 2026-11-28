@@ -122,6 +122,27 @@ def test_color_image_construction(
     benchmark(ac.ColorImage, color_image)
 
 
+def test_color_line_from_point_construction(
+    benchmark: BenchmarkFixture,
+    color_point: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.ColorLine, color_point)
+
+
+def test_color_image_from_point_construction(
+    benchmark: BenchmarkFixture,
+    color_point: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.ColorImage, color_point)
+
+
+def test_color_image_from_line_construction(
+    benchmark: BenchmarkFixture,
+    color_line: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.ColorImage, color_line)
+
+
 def test_normalize_spectral_set(
     benchmark: BenchmarkFixture,
     spectral_set: ac.SpectralSet,

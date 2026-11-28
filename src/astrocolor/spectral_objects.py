@@ -26,10 +26,10 @@ from .auxiliary import (
 )
 from .config import Config
 from .core import (
-    BaseObject,
     Cube,
     Item,
     Set,
+    SpectralAxisObject,
     UncertaintyHandler,
     ValueHandler,
     nm_red_limit,
@@ -88,7 +88,7 @@ def _extend_covariance(
     return extended
 
 
-class SpectralObject(BaseObject):
+class SpectralObject(SpectralAxisObject):
     """
     Internal parent class for Spectrum (1D), SpectralSet (2D) and SpectralCube (3D).
     The first index of the "brightness" array iterates over the spectral axis.
@@ -666,7 +666,7 @@ class SpectralObject(BaseObject):
     @override
     def _apply_element_wise_operation(
         self,
-        other: 'BaseObject',
+        other: 'SpectralAxisObject',
         value_handling: ValueHandler,
         uncertainty_handling: UncertaintyHandler
     ) -> 'SpectralObject':

@@ -17,7 +17,7 @@ import numpy.typing as npt
 
 from .auxiliary import uniform_grid
 from .config import Config
-from .core import BaseObject, nm_step, wavelength_nm_dtype
+from .core import SpectralAxisObject, nm_step, wavelength_nm_dtype
 from .errors import (
     FilterNetworkError,
     FilterNotFoundError,
@@ -197,47 +197,47 @@ class FilterObject(SpectralObject):
         )
 
     @override
-    def _as_operand(self) -> 'BaseObject':
+    def _as_operand(self) -> 'SpectralAxisObject':
         """ Filters participate in arithmetic as plain spectral objects. """
         return self._as_spectral()
 
     @override
-    def __add__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __add__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the mathematical sum as a spectral object, without re-normalization. """
         return self._as_spectral() + other
 
     @override
-    def __radd__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __radd__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the reflected mathematical sum as a spectral object. """
         return self._as_spectral() + other
 
     @override
-    def __sub__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __sub__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the mathematical difference as a spectral object, without re-normalization. """
         return self._as_spectral() - other
 
     @override
-    def __rsub__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __rsub__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the reflected mathematical difference as a spectral object. """
         return self._as_spectral().__rsub__(other)
 
     @override
-    def __mul__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __mul__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the mathematical product as a spectral object, without re-normalization. """
         return self._as_spectral() * other
 
     @override
-    def __rmul__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __rmul__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the reflected mathematical product as a spectral object. """
         return self._as_spectral() * other
 
     @override
-    def __truediv__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __truediv__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the mathematical quotient as a spectral object, without re-normalization. """
         return self._as_spectral() / other
 
     @override
-    def __rtruediv__(self, other: 'BaseObject | npt.ArrayLike') -> SpectralObject:
+    def __rtruediv__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> SpectralObject:
         """ Returns the reflected mathematical quotient as a spectral object. """
         return self._as_spectral().__rtruediv__(other)
 

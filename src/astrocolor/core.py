@@ -1,9 +1,10 @@
 """
 Shared spectral grid and dimensional base classes.
 
-`UniformSpectralGrid` defines the fixed wavelength grid, `BaseObject` provides
-the common data model and operators, and `Item`, `Set` and `Cube` add 1D/2D/3D
-spatial behavior.
+`UniformSpectralGrid` defines the fixed wavelength grid, `DimensionalObject`
+provides the metrics and data model shared by every public object, and
+`SpectralAxisObject` adds the spectral axis and arithmetic for the spectral
+family. `Item`, `Set` and `Cube` add 1D/2D/3D spatial behavior.
 """
 
 from collections.abc import Callable, Iterator
@@ -120,30 +121,32 @@ class UniformSpectralGrid:
         return uniform_grid(start, end, nm_step, dtype=wavelength_nm_dtype)
 
 
-class BaseObject(UniformSpectralGrid):
+class DimensionalObject:
     """
-    Internal class for inheriting spectral data properties.
-    Provides common attributes and methods for all (photo)spectral objects.
+    Internal class for inheriting the data model shared by all public objects.
+
+    It declares the dimensional metrics (`ndim`, `spectral_size`,
+    `spatial_shape`, `spatial_size`), the uncertainty accessors and the common
+    string representation. `SpectralAxisObject` adds the spectral axis and
+    arithmetic; `ColorObject` adds the color system and the display pipeline.
+    The second axis is always spatial, so `spatial_shape` is `()` for 1D
+    objects, `(length,)` for 2D ones, and `(width, height)` for 3D ones.
+
+    `ndim` is a class-level property of the object family, not of a particular
+    array: subclasses declare it and are responsible for validating the stored
+    data against it.
     """
-    wavelength_nm: npt.NDArray[np.integer] = NotImplemented  # the own spectral axis or the wavelength range of the filter set
     spectral_dist: npt.NDArray[np.floating] = NotImplemented
     uncertainty: Uncertainty | None = None
     name: object = None
 
     ndim: ClassVar[int] = NotImplemented
 
-    wavelength_nm_dtype: Final[npt.DTypeLike] = wavelength_nm_dtype
-    spectral_dist_dtype: Final[npt.DTypeLike] = spectral_dist_dtype
-    uncertainty_dtype: Final[npt.DTypeLike] = uncertainty_dtype
-
-    # Reflected operators must handle `ndarray <op> object` as a whole array;
-    # otherwise NumPy builds an object array of the operation results.
-    __array_ufunc__: ClassVar[None] = None
-
     @property
     def spectral_size(self) -> int:
         """ Returns the spectral axis length. """
-        # Alternative `self.wavelength_nm.size` is not used because `wavelength_nm` is not always implemented
+        # Alternative `self.wavelength_nm.size` is not used because
+        # `wavelength_nm` is not always implemented.
         return cast(int, self.spectral_dist.shape[0])
 
     @property
@@ -175,6 +178,91 @@ class BaseObject(UniformSpectralGrid):
             return None
         return self.uncertainty.covariance_matrix
 
+    def _repr_metadata_config(self) -> dict[str, str]:
+        """ Generates the name and size entries of the string representation. """
+        # Name preparation
+        if self.name is None:
+            repr_config: dict[str, str] = {}
+        else:
+            if isinstance(self.name, str):
+                name_str = f"'{self.name}'"
+            else:
+                name_str = str(self.name)
+            repr_config = {
+                'name': name_str,
+            }
+        # Size preparation
+        spatial_shape = self.spatial_shape
+        size_str = f'{self.spectral_size} spectral'
+        if spatial_shape:
+            if len(spatial_shape) == 1:
+                spatial_info = spatial_shape[0]
+            else:
+                spatial_info = str(spatial_shape).replace(', ', ' × ')
+            size_str += f' × {spatial_info} spatial'
+        size_str += ' data points'
+        return repr_config | {'size': size_str}
+
+    def _repr_data_config(self) -> dict[str, str]:
+        """ Generates the data entries of the string representation. """
+        repr_config: dict[str, str] = {
+            'spectral_dist': repr_generator(self.spectral_dist)
+        }
+        if self.uncertainty is not None:
+            if self.spectral_dist.ndim > 1:
+                # Perf: a summary avoids materializing a full std/covariance
+                # array just to print a few rows or a generic placeholder.
+                # repr on 21 x 500 x 1000 cube with std: 98.4 -> 0.10 ms.
+                repr_config |= {'uncertainty': repr(self.uncertainty)}
+            elif self.uncertainty.is_covariance:
+                repr_config |= {
+                    'covariance_matrix': repr_generator(self.uncertainty.covariance_matrix)
+                }
+            else:
+                repr_config |= {
+                    'standard_deviation': repr_generator(self.uncertainty.standard_deviation)
+                }
+        return repr_config
+
+    def _generate_repr_config(self) -> dict[str, str]:
+        """ Generates configuration for string representation in __repr__() """
+        return self._repr_metadata_config() | self._repr_data_config()
+
+    @override
+    def __repr__(self) -> str:
+        """
+        Returns a string representation of the object.
+        The string is formatted based on the `_generate_repr_config`, unique for different classes.
+        """
+        repr_config = self._generate_repr_config()
+        output = f'{self.__class__.__name__}('
+        for key, value in repr_config.items():
+            output += f'\n\t{key} = {value.replace("\n", "\n\t")},'
+        output = output[:-1] # removing the last comma
+        output += '\n)'
+        return output
+
+
+class SpectralAxisObject(DimensionalObject, UniformSpectralGrid):
+    """
+    Internal class for objects indexed by a spectral axis.
+
+    The first axis is a wavelength or filter-band axis, as opposed to the
+    color-channel axis of `ColorObject`. It is shared by continuous spectra
+    (`SpectralObject`), photometric measurements (`PhotospectralObject`) and
+    filter profiles (`FilterObject`). Adds the wavelength axis, spectral grid
+    helpers and element-wise arithmetic on top of `DimensionalObject`.
+    """
+    wavelength_nm: npt.NDArray[np.integer] = NotImplemented  # the own spectral axis or the wavelength range of the filter set
+
+    wavelength_nm_dtype: Final[npt.DTypeLike] = wavelength_nm_dtype
+    spectral_dist_dtype: Final[npt.DTypeLike] = spectral_dist_dtype
+    uncertainty_dtype: Final[npt.DTypeLike] = uncertainty_dtype
+
+    # Reflected operators must handle `ndarray <op> object` as a whole array;
+    # otherwise NumPy builds an object array of the operation results.
+    __array_ufunc__: ClassVar[None] = None
+
     @classmethod
     def _from_trusted_arrays(
         cls,
@@ -191,7 +279,7 @@ class BaseObject(UniformSpectralGrid):
         obj.name = name
         return obj
 
-    def _as_operand(self) -> 'BaseObject':
+    def _as_operand(self) -> 'SpectralAxisObject':
         """
         Returns the representation in which this object participates in arithmetic.
 
@@ -211,7 +299,7 @@ class BaseObject(UniformSpectralGrid):
 
     def convert_from_photon_spectral_density(self) -> Self:
         """
-        Returns a new BaseObject converted from photon spectral density
+        Returns a new SpectralAxisObject converted from photon spectral density
         to energy spectral density, using the fact that E = h c / λ.
         Implemented in the inherited classes.
         """
@@ -219,7 +307,7 @@ class BaseObject(UniformSpectralGrid):
 
     def convert_from_energy_spectral_density_per_frequency(self) -> Self:
         """
-        Returns a new BaseObject converted from frequency spectral density
+        Returns a new SpectralAxisObject converted from frequency spectral density
         to energy spectral density, using the fact that f_λ = f_ν c / λ².
         Implemented in the inherited classes.
         """
@@ -227,7 +315,7 @@ class BaseObject(UniformSpectralGrid):
 
     def _apply_element_wise_operation(
         self,
-        other: 'BaseObject',  # pyright: ignore[reportUnusedParameter]
+        other: 'SpectralAxisObject',  # pyright: ignore[reportUnusedParameter]
         value_handling: ValueHandler,  # pyright: ignore[reportUnusedParameter]
         uncertainty_handling: UncertaintyHandler  # pyright: ignore[reportUnusedParameter]
     ) -> Self:
@@ -236,7 +324,7 @@ class BaseObject(UniformSpectralGrid):
         Implemented in the inherited classes.
 
         Args:
-        - other: Another BaseObject for element-wise operations.
+        - other: Another SpectralAxisObject for element-wise operations.
         - value_handling: Function to handle the value transformation.
         - uncertainty_handling: Function to handle the uncertainty propagation.
 
@@ -247,7 +335,7 @@ class BaseObject(UniformSpectralGrid):
 
     def _apply_spectral_operation(
         self,
-        other: 'BaseObject',
+        other: 'SpectralAxisObject',
         value_handling: ValueHandler,
         uncertainty_handling: UncertaintyHandler
     ) -> Self:
@@ -257,7 +345,7 @@ class BaseObject(UniformSpectralGrid):
         By default, it is equivalent to the element-wise operation.
 
         Args:
-        - other: Another BaseObject for the operation.
+        - other: Another SpectralAxisObject for the operation.
         - value_handling: Function to handle the value transformation.
         - uncertainty_handling: Function to handle the uncertainty propagation.
 
@@ -290,80 +378,80 @@ class BaseObject(UniformSpectralGrid):
         output.uncertainty = uncertainty_handling(self.spectral_dist, self.uncertainty, operand, None)
         return output
 
-    def __add__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __add__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the addition operator.
 
         Returns:
         - A new (photo)spectral object with element-wise or scalar addition applied.
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_element_wise_operation(other._as_operand(), add_value, add_uncertainty)
         else:
             return self._apply_scalar_operation(other, add_value, add_uncertainty)
 
-    def __sub__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __sub__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the subtraction operator.
 
         Returns:
         - A new (photo)spectral object with element-wise or scalar subtraction applied.
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_element_wise_operation(other._as_operand(), sub_value, sub_uncertainty)
         else:
             return self._apply_scalar_operation(other, sub_value, sub_uncertainty)
 
-    def __mul__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __mul__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the multiplication operator.
 
         Returns:
         - A new object with spectral (element-wise) or scalar multiplication applied.
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_spectral_operation(other._as_operand(), mul_value, mul_uncertainty)
         else:
             return self._apply_scalar_operation(other, mul_value, mul_uncertainty)
 
-    def __truediv__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __truediv__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the division operator.
 
         Returns:
         - A new object with spectral (element-wise) or scalar division applied.
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_spectral_operation(other._as_operand(), div_value, div_uncertainty)
         else:
             return self._apply_scalar_operation(other, div_value, div_uncertainty)
 
-    def __radd__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __radd__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the reflected addition operator (`other + self`).
         """
         return self.__add__(other)
 
-    def __rsub__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __rsub__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the reflected subtraction operator (`other - self`).
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_element_wise_operation(other._as_operand(), rsub_value, sub_uncertainty)
         else:
             return self._apply_scalar_operation(other, rsub_value, sub_uncertainty)
 
-    def __rmul__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __rmul__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the reflected multiplication operator (`other * self`).
         """
         return self.__mul__(other)
 
-    def __rtruediv__(self, other: 'BaseObject | npt.ArrayLike') -> Self:
+    def __rtruediv__(self, other: 'SpectralAxisObject | npt.ArrayLike') -> Self:
         """
         Implements the reflected division operator (`other / self`).
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             return self._apply_spectral_operation(other._as_operand(), rdiv_value, rdiv_uncertainty)
         else:
             return self._apply_scalar_operation(other, rdiv_value, rdiv_uncertainty)
@@ -382,12 +470,12 @@ class BaseObject(UniformSpectralGrid):
     @override
     def __eq__(self, other: object) -> bool:
         """
-        Checks equality with another BaseObject instance.
+        Checks equality with another SpectralAxisObject instance.
 
         Returns:
         - True if both wavelength and spectral distribution arrays are equal.
         """
-        if isinstance(other, BaseObject):
+        if isinstance(other, SpectralAxisObject):
             self_wavelengths = self._comparison_wavelengths()
             other_wavelengths = other._comparison_wavelengths()
             if self_wavelengths is None or other_wavelengths is None:
@@ -410,7 +498,7 @@ class BaseObject(UniformSpectralGrid):
         """
         wavelengths = self._comparison_wavelengths()
         if wavelengths is None:
-            # A BaseObject without a wavelength axis cannot be compared by
+            # A SpectralAxisObject without a wavelength axis cannot be compared by
             # content, so fall back to identity semantics for hashing.
             return object.__hash__(self)
         wavelength_array = np.ascontiguousarray(wavelengths, dtype=np.float64)
@@ -425,77 +513,22 @@ class BaseObject(UniformSpectralGrid):
             values.tobytes(),
         ))
 
-    def _generate_repr_config(self) -> dict[str, str]:
-        """ Generates default configuration for string representation in __repr__() """
-        # Name preparation
-        if self.name is None:
-            repr_config = {}
-        else:
-            if isinstance(self.name, str):
-                name_str = f"'{self.name}'"
-            else:
-                name_str = str(self.name)
-            repr_config = {
-                'name': name_str,
-            }
-        size_str = f'{self.spectral_size} spectral'
-        # Size preparation
-        if len(self.spatial_shape) != 0:
-            if len(self.spatial_shape) == 1:
-                spatial_info = self.spatial_shape[0]
-            else:
-                spatial_info = str(self.spatial_shape).replace(', ', ' × ')
-            size_str += f' × {spatial_info} spatial'
-        size_str += ' data points'
-        # Create configuration
-        repr_config |= {
-            'size': size_str,
-        }
+    @override
+    def _repr_data_config(self) -> dict[str, str]:
+        """ Generates the spectral axis and data entries of the representation. """
         if self.wavelength_nm is NotImplemented:
             nm_str = 'NotImplemented'
         else:
             nm_str = repr_generator(self.wavelength_nm)
-        repr_config |= {
-            'wavelength_nm': nm_str,
-            'spectral_dist': repr_generator(self.spectral_dist)
-        }
-        if self.uncertainty is not None:
-            if self.spectral_dist.ndim > 1:
-                # Perf: a summary avoids materializing a full std/covariance
-                # array just to print a few rows or a generic placeholder.
-                # repr on 21 x 500 x 1000 cube with std: 98.4 -> 0.10 ms.
-                repr_config |= {'uncertainty': repr(self.uncertainty)}
-            elif self.uncertainty.is_covariance:
-                repr_config |= {
-                    'covariance_matrix': repr_generator(self.uncertainty.covariance_matrix)
-                }
-            else:
-                repr_config |= {
-                    'standard_deviation': repr_generator(self.uncertainty.standard_deviation)
-                }
-        return repr_config
-
-    @override
-    def __repr__(self) -> str:
-        """
-        Returns a string representation of the object.
-        The string is formatted based on the `_generate_repr_config`, unique for different classes.
-        """
-        repr_config = self._generate_repr_config()
-        output = f'{self.__class__.__name__}('
-        for key, value in repr_config.items():
-            output += f'\n\t{key} = {value.replace("\n", "\n\t")},'
-        output = output[:-1] # removing the last comma
-        output += '\n)'
-        return output
+        return {'wavelength_nm': nm_str} | super()._repr_data_config()
 
 
 # For type checkers, this structure needed to set a dimensional hierarchy between classes
-LowerDimensionalType = TypeVar('LowerDimensionalType', bound='BaseObject')
-HigherDimensionalType = TypeVar('HigherDimensionalType', bound='BaseObject')
+LowerDimensionalType = TypeVar('LowerDimensionalType', bound='SpectralAxisObject')
+HigherDimensionalType = TypeVar('HigherDimensionalType', bound='SpectralAxisObject')
 
 
-class Item[HigherDimensionalType: BaseObject](BaseObject):
+class Item[HigherDimensionalType: SpectralAxisObject](SpectralAxisObject):
     """
     Internal class for inheriting spatial data properties (1D).
     Represents a single spectrum.
@@ -504,7 +537,7 @@ class Item[HigherDimensionalType: BaseObject](BaseObject):
     ndim: ClassVar[int] = 1
 
 
-class Set[HigherDimensionalType: BaseObject, LowerDimensionalType: BaseObject](BaseObject):
+class Set[HigherDimensionalType: SpectralAxisObject, LowerDimensionalType: SpectralAxisObject](SpectralAxisObject):
     """
     Internal class for inheriting spatial data properties (2D).
     Represents a set of spectra.
@@ -534,7 +567,7 @@ class Set[HigherDimensionalType: BaseObject, LowerDimensionalType: BaseObject](B
         return output
 
 
-class Cube[LowerDimensionalType: BaseObject](BaseObject):
+class Cube[LowerDimensionalType: SpectralAxisObject](SpectralAxisObject):
     """
     Internal class for inheriting spatial data properties (3D).
     Represents a cube of spectra.

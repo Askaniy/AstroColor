@@ -81,6 +81,7 @@ words = [
     "arraysize",
     "astrocolor",
     "asttype",
+    "atleast",
     "bandpass",
     "basedpyright",
     "benchmarked",
