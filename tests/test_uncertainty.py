@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -363,6 +365,80 @@ def test_non_finite_covariance_raises_typed_error(
     message = str(exc_info.value)
     assert message == expected_message
     assert '"None"' not in message
+
+
+class TestCovarianceTolerance:
+    """ Regression tests for the relative tolerance of negative variances. """
+
+    def test_tolerated_negative_variance_is_zeroed(self):
+        covariance = np.diag([1., 2., 4.])
+        covariance[0, 0] = -1e-12
+
+        uncertainty = Uncertainty.from_covariance(covariance, (3,))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            standard_deviation = uncertainty.standard_deviation
+        np.testing.assert_array_equal(uncertainty.variance, [0., 2., 4.])
+        np.testing.assert_array_equal(standard_deviation, [0., np.sqrt(2.), 2.])
+        assert uncertainty.covariance_input()[0, 0] == 0.
+
+    def test_small_variance_scale_does_not_get_absolute_tolerance(self):
+        # The old global scale was max(1.0, max|C|), so -1e-11 was accepted
+        # for variances of 1e-12 and produced a negative stored variance.
+        covariance = np.diag([1e-12, 2e-12])
+        covariance[0, 0] = -1e-11
+
+        with pytest.raises(NegativeVarianceError):
+            _ = Uncertainty.from_covariance(covariance, (2,))
+
+    def test_large_off_diagonal_does_not_mask_negative_variance(self):
+        # A huge correlation must not set the tolerance for the diagonal.
+        covariance = np.array([[1e-6, 1e6], [1e6, 1e-6]])
+        covariance[0, 0] = -1e-8
+
+        with pytest.raises(NegativeVarianceError):
+            _ = Uncertainty.from_covariance(covariance, (2,))
+
+    @pytest.mark.parametrize('scale', [1e-12, 1., 1e6])
+    def test_tolerance_is_relative_to_the_variance_scale(self, scale: float):
+        covariance = np.eye(2) * scale
+        covariance[0, 0] = -0.5e-8 * scale
+
+        uncertainty = Uncertainty.from_covariance(covariance, (2,))
+        assert uncertainty.variance[0] == 0.
+
+        covariance[0, 0] = -2e-8 * scale
+        with pytest.raises(NegativeVarianceError):
+            _ = Uncertainty.from_covariance(covariance, (2,))
+
+    def test_tolerance_is_per_spatial_element(self):
+        covariance = np.zeros((2, 2, 2))
+        covariance[:, :, 0] = np.eye(2)
+        covariance[:, :, 1] = np.eye(2) * 1e-12
+        covariance[0, 0, 0] = -1e-12
+
+        uncertainty = Uncertainty.from_covariance(covariance, (2, 2))
+
+        assert uncertainty.variance[0, 0] == 0.
+        assert uncertainty.variance[0, 1] == 1e-12
+        # A bright pixel must not excuse a negative variance in a dark one.
+        covariance[0, 0, 1] = -1e-11
+        with pytest.raises(NegativeVarianceError):
+            _ = Uncertainty.from_covariance(covariance, (2, 2))
+
+    def test_unchecked_covariance_exposes_nonnegative_derived_values(self):
+        # `standard_deviation` must not return nan for an internal object that
+        # carries roundoff-level negative diagonal entries.
+        uncertainty = Uncertainty.from_covariance_unchecked(
+            np.diag([-1e-12, 1.]), (2,)
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            standard_deviation = uncertainty.standard_deviation
+        np.testing.assert_array_equal(uncertainty.variance, [0., 1.])
+        np.testing.assert_array_equal(standard_deviation, [0., 1.])
 
 
 def test_scale_scales_standard_deviation_and_keeps_compact():

@@ -426,9 +426,18 @@ def spatial_downscaling(
     else:
         return spectral_dist[:,::factor,::factor], covariance_matrix[:,:,::factor,::factor]
 
+
+# Relative tolerance for comparing covariance entries with the covariance scale.
+# It distinguishes floating-point roundoff from a physically invalid covariance:
+# entries much smaller than this fraction of the local variance scale are
+# treated as numerical noise. A fixed absolute tolerance would depend on the units
+# of the data and would behave differently for small spectra.
+COVARIANCE_RTOL = 1e-8
+
+
 def is_diagonal(
     arr: npt.NDArray[np.floating],
-    rtol: float = 1e-8,
+    rtol: float = COVARIANCE_RTOL,
 ) -> bool:
     """
     Checks if an array is diagonal along the first two axes.

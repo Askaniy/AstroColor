@@ -227,3 +227,34 @@ def test_constrained_projection_satisfies_kkt_without_mutating_input(
     # KKT: zero gradient on positive coordinates, nonnegative gradient on zeros.
     np.testing.assert_allclose(gradient[active], 0.0, atol=1e-8)
     assert np.all(gradient[~active] >= -1e-8)
+
+
+def test_nonnegative_factor_accepts_psd_matrix_with_zero_eigenvalue():
+    matrix = np.diag([1., 0.])
+
+    factor = _nonnegative_factor(matrix)
+
+    np.testing.assert_allclose(factor.T @ factor, matrix)
+
+
+def test_nonnegative_factor_accepts_roundoff_negative_eigenvalue():
+    angle = 0.3
+    rotation = np.array([
+        [np.cos(angle), -np.sin(angle)],
+        [np.sin(angle), np.cos(angle)],
+    ])
+    matrix = rotation @ np.diag([1., -1e-9]) @ rotation.T
+
+    factor = _nonnegative_factor(matrix)
+
+    expected = rotation @ np.diag([1., 0.]) @ rotation.T
+    np.testing.assert_allclose(factor.T @ factor, expected, atol=1e-12)
+
+
+def test_nonnegative_factor_rejects_negative_eigenvalue_relative_to_scale():
+    # `-1e-16` is 1e-4 of the matrix scale, not roundoff. The old absolute
+    # threshold max(1.0, largest_eigenvalue) accepted it.
+    matrix = np.diag([1e-12, -1e-16])
+
+    with pytest.raises(np.linalg.LinAlgError):
+        _ = _nonnegative_factor(matrix)

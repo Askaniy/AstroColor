@@ -16,7 +16,7 @@ from scipy.optimize import (
     nnls,
 )
 
-from .auxiliary import smoothness_matrix
+from .auxiliary import COVARIANCE_RTOL, smoothness_matrix
 from .config import Config
 from .errors import UnsupportedDimensionError, uncertainty_loss_warning
 from .filter_objects import FilterSet
@@ -85,7 +85,7 @@ def _nonnegative_factor(matrix: npt.NDArray[np.floating]) -> npt.NDArray[np.floa
             np.linalg.eigh(matrix),
         )
         largest_eigenvalue = cast(float, np.max(np.abs(eigenvalues)))
-        if np.any(eigenvalues < -1e-10 * max(1.0, largest_eigenvalue)):
+        if np.any(eigenvalues < -COVARIANCE_RTOL * largest_eigenvalue):
             raise
         return np.sqrt(np.maximum(eigenvalues, 0.0))[:, np.newaxis] * eigenvectors.T
     return lower.T
