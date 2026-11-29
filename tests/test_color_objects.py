@@ -935,6 +935,26 @@ class TestDisplaySettings:
         assert uncertainty is None
         assert not np.all(np.isfinite(rendered))
 
+    def test_render_drops_uncertainty_when_encoding_overflows(self):
+        system = ac.default_color_system
+        color = ac.ColorPoint(
+            np.array([0.001, 0.001, 0.001]),
+            np.diag([1e307, 1e307, 1e307]),
+            color_system=system,
+            name='huge covariance',
+        )
+
+        with pytest.warns(NonFiniteScaleWarning, match='huge covariance'):
+            rendered, uncertainty = color.render(
+                ac.DisplaySettings(color_system=system, maximize_brightness=False)
+            )
+
+        assert uncertainty is None
+        np.testing.assert_allclose(
+            rendered,
+            system.encode(np.array([0.001, 0.001, 0.001])),
+        )
+
     def test_render_warns_and_drops_uncertainty_without_derivative(self):
         custom_space = ac.ColorSpace(
             name='Custom square',

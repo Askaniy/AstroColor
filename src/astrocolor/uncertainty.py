@@ -17,6 +17,7 @@ time; the stored representation of the source object is not changed.
 """
 
 from math import ceil, prod, sqrt
+from sys import float_info
 from typing import Self, cast, override
 
 import numpy as np
@@ -33,10 +34,15 @@ from .errors import (
     NegativeStandardDeviationError,
     NegativeVarianceError,
     NonFiniteCovarianceError,
+    UncertaintyOverflowError,
     non_finite_values_warning,
 )
 
 type CovarianceResult = npt.NDArray[np.floating] | float | None
+
+# `std**2` overflows exactly when `std` exceeds this value; comparing the
+# maximum avoids both the `errstate` context and a raw NumPy warning.
+_MAX_FINITE_STANDARD_DEVIATION = sqrt(float_info.max)
 
 
 def _broadcast_to_shape(
@@ -292,6 +298,10 @@ class Uncertainty:
             non_finite_values_warning('standard deviation', name)
         if np.any(std < 0):
             raise NegativeStandardDeviationError(name)
+        if std.size and float(std.max()) > _MAX_FINITE_STANDARD_DEVIATION:
+            raise UncertaintyOverflowError(
+                'Standard deviation is too large: its square is not finite.'
+            )
         return cls.from_variance_unchecked(std**2, data_shape)
 
     @classmethod
@@ -384,6 +394,17 @@ class Uncertainty:
         else:
             covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
             _ = self._validate_covariance(covariance, data_shape, name)
+
+    def _raise_if_non_finite(self, operation: str) -> None:
+        """ Rejects a computed variance or covariance that overflowed to `inf` or `nan`. """
+        values = (
+            self._variance if self._variance is not None
+            else cast(npt.NDArray[np.floating], self._covariance_matrix)
+        )
+        if not np.all(np.isfinite(values)):
+            raise UncertaintyOverflowError(
+                f'{operation} produced a non-finite variance or covariance; the values are too large.'
+            )
 
     @property
     def data_shape(self) -> tuple[int, ...]:
@@ -624,7 +645,35 @@ class Uncertainty:
 
         Sparse operators are applied without densifying them, which keeps
         dense-grid spectral binning at O(n + m) memory.
+
+        Raises `UncertaintyOverflowError` if the propagated variance or
+        covariance is not finite.
         """
+        # NumPy `matmul`/elementwise operations honor `errstate`, so the common
+        # compact and dense paths raise on overflow without an extra O(n) scan.
+        # Sparse operators and the spatial `einsum` path do not, so their
+        # result is validated explicitly.
+        covariance = self._covariance_matrix
+        needs_post_check = issparse(matrix) or (
+            not Config.ignore_correlations
+            and self._variance is None
+            and covariance is not None
+            and covariance.ndim > 2
+        )
+        if needs_post_check:
+            with np.errstate(over='ignore', invalid='ignore'):
+                result = self._propagate(matrix)
+            result._raise_if_non_finite('Uncertainty propagation')
+            return result
+        try:
+            with np.errstate(over='raise', invalid='raise'):
+                return self._propagate(matrix)
+        except FloatingPointError as exc:
+            raise UncertaintyOverflowError(
+                'Uncertainty propagation produced a non-finite variance or covariance; the values are too large.'
+            ) from exc
+
+    def _propagate(self, matrix: npt.ArrayLike | csr_matrix) -> Self:
         if issparse(matrix):
             return self._propagate_sparse(matrix)
         matrix = cast(
@@ -680,7 +729,8 @@ class Uncertainty:
         varies, the result has to be a full matrix.
 
         Raises `InconsistentDerivativeShapeError` if `derivative` does not
-        match the data shape.
+        match the data shape, and `UncertaintyOverflowError` if the result is
+        not finite.
         """
         slope = np.asarray(derivative, dtype=np.float64)
         if slope.shape != self._data_shape:
@@ -690,23 +740,28 @@ class Uncertainty:
         # Perf: the compact representation and the diagonal-only mode stay
         # compact instead of materializing a (n, n, *spatial) matrix just to
         # scale it by a diagonal Jacobian.
-        with np.errstate(invalid='ignore', over='ignore'):
-            if self._variance is not None or Config.ignore_correlations:
-                variance = self.variance * slope**2
-                return self.from_variance_unchecked(variance, self._data_shape)
-            covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
-            if covariance.ndim == 2:
-                # Perf: a shared (n, n) matrix stays shared when the derivative is
-                # spatially constant, instead of growing to (n, n, *spatial).
-                spectral_slope = _reduce_spatial_weight(slope, self._data_shape)
-                if spectral_slope is not None:
-                    scaled = covariance * spectral_slope[:, np.newaxis] * spectral_slope[np.newaxis, :]
-                    return self.from_covariance_unchecked(scaled, self._data_shape)
-                covariance = covariance.reshape(
-                    (self.spectral_size, self.spectral_size, *((1,) * len(self.spatial_shape)))
-                )
-            scaled_covariance = covariance * slope[:, np.newaxis] * slope[np.newaxis, :]
-            return self.from_covariance_unchecked(scaled_covariance, self._data_shape)
+        try:
+            with np.errstate(invalid='raise', over='raise'):
+                if self._variance is not None or Config.ignore_correlations:
+                    variance = self.variance * slope**2
+                    return self.from_variance_unchecked(variance, self._data_shape)
+                covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
+                if covariance.ndim == 2:
+                    # Perf: a shared (n, n) matrix stays shared when the derivative is
+                    # spatially constant, instead of growing to (n, n, *spatial).
+                    spectral_slope = _reduce_spatial_weight(slope, self._data_shape)
+                    if spectral_slope is not None:
+                        scaled = covariance * spectral_slope[:, np.newaxis] * spectral_slope[np.newaxis, :]
+                        return self.from_covariance_unchecked(scaled, self._data_shape)
+                    covariance = covariance.reshape(
+                        (self.spectral_size, self.spectral_size, *((1,) * len(self.spatial_shape)))
+                    )
+                scaled_covariance = covariance * slope[:, np.newaxis] * slope[np.newaxis, :]
+                return self.from_covariance_unchecked(scaled_covariance, self._data_shape)
+        except FloatingPointError as exc:
+            raise UncertaintyOverflowError(
+                'Elementwise uncertainty propagation produced a non-finite variance or covariance; the values are too large.'
+            ) from exc
 
     def scale(self, factor: float) -> Self:
         """
@@ -716,15 +771,16 @@ class Uncertainty:
         factor; the compact representation stays compact.
 
         Raises:
-        - `ValueError`: if `factor` is not finite, its square overflows, or
-          scaling overflows the stored variance or covariance.
+        - `ValueError`: if `factor` is not finite.
+        - `UncertaintyOverflowError`: if its square or the scaled result
+          overflows.
         """
         factor = float(factor)
         if not np.isfinite(factor):
             raise ValueError(f'Scale factor must be finite, not {factor}')
         squared = factor * factor
         if not np.isfinite(squared):
-            raise ValueError(
+            raise UncertaintyOverflowError(
                 f'Scale factor {factor} is too large: its square is not finite.'
             )
         # A finite factor and a finite square can still overflow an already
@@ -740,7 +796,7 @@ class Uncertainty:
                     covariance * squared, self._data_shape
                 )
         except FloatingPointError as exc:
-            raise ValueError(
+            raise UncertaintyOverflowError(
                 f'Scaling by {factor} overflows the variance or covariance.'
             ) from exc
 

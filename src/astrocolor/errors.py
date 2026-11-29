@@ -83,6 +83,9 @@ class NonFiniteCovarianceError(AstroColorError, ValueError):
     def __init__(self, name: object = None):
         super().__init__(f'Covariance matrix contains non-finite values{_name_suffix(name)}.')
 
+class UncertaintyOverflowError(AstroColorError, ValueError):
+    """ An uncertainty operation produced a non-finite variance or covariance. """
+
 class NonFiniteFilterProfileError(AstroColorError, ValueError):
     def __init__(self, name: object = None):
         super().__init__(f'Filter profile contains non-finite values{_name_suffix(name)}.')

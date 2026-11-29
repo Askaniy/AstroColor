@@ -1,4 +1,6 @@
 import warnings
+from math import sqrt
+from sys import float_info
 
 import numpy as np
 import numpy.typing as npt
@@ -11,6 +13,7 @@ from astrocolor.errors import (
     NegativeVarianceError,
     NonFiniteCovarianceError,
     UncertaintyLossWarning,
+    UncertaintyOverflowError,
 )
 from astrocolor.uncertainty import Uncertainty, combine_covariance_terms
 
@@ -548,6 +551,95 @@ def test_combine_covariance_terms_handles_large_scalar_weights():
 
     assert result is not None
     assert np.isinf(result)
+
+
+def test_from_standard_deviation_rejects_overflow_without_raw_warning():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(UncertaintyOverflowError, match='square is not finite'):
+            _ = Uncertainty.from_standard_deviation(np.array([1e200]), (1,))
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_from_standard_deviation_accepts_the_largest_safe_value():
+    limit = sqrt(float_info.max)
+    uncertainty = Uncertainty.from_standard_deviation(np.array([limit]), (1,))
+    assert np.isfinite(uncertainty.variance).all()
+
+    with pytest.raises(UncertaintyOverflowError, match='square is not finite'):
+        _ = Uncertainty.from_standard_deviation(
+            np.array([np.nextafter(limit, np.inf)]), (1,)
+        )
+
+
+@pytest.mark.parametrize(
+    'uncertainty',
+    [
+        pytest.param(
+            Uncertainty.from_standard_deviation(np.array([1e154]), (1,)),
+            id='variance',
+        ),
+        pytest.param(
+            Uncertainty.from_covariance(np.array([[1e308]]), (1,)),
+            id='covariance',
+        ),
+    ],
+)
+def test_apply_pointwise_rejects_overflow_without_raw_warning(uncertainty: Uncertainty):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(UncertaintyOverflowError, match='Elementwise uncertainty propagation'):
+            _ = uncertainty.apply_pointwise(np.array([10.]))
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+@pytest.mark.parametrize(
+    'uncertainty',
+    [
+        pytest.param(
+            Uncertainty.from_standard_deviation(np.array([1e154]), (1,)),
+            id='variance',
+        ),
+        pytest.param(
+            Uncertainty.from_covariance(np.array([[1e308]]), (1,)),
+            id='covariance',
+        ),
+    ],
+)
+def test_propagate_rejects_overflow_without_raw_warning(uncertainty: Uncertainty):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(UncertaintyOverflowError, match='Uncertainty propagation'):
+            _ = uncertainty.propagate(np.array([[10.]]))
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_spatial_covariance_propagation_rejects_overflow():
+    # Spatial covariance takes the `einsum` path, which does not honor
+    # `np.errstate`; the explicit result check must catch the overflow.
+    uncertainty = Uncertainty.from_covariance(np.full((1, 1, 2), 1e308), (1, 2))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with pytest.raises(UncertaintyOverflowError, match='Uncertainty propagation'):
+            _ = uncertainty.propagate(np.array([[10.]]))
+
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+def test_spatial_covariance_ignore_correlations_rejects_overflow():
+    # With `ignore_correlations` the same data go through a dense matmul,
+    # which honors `errstate`; the post-check must not be needed for it.
+    uncertainty = Uncertainty.from_covariance(np.full((1, 1, 2), 1e308), (1, 2))
+
+    with (
+        ac.Config.override(ignore_correlations=True),
+        pytest.raises(UncertaintyOverflowError, match='Uncertainty propagation'),
+    ):
+        _ = uncertainty.propagate(np.array([[10.]]))
 
 
 class TestMeanSpectrumUncertainty:
