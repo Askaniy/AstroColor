@@ -455,6 +455,43 @@ class TestSpectrometryOverlap:
         with pytest.warns(LowOverlapWarning):
             _ = ac.get_spectrometry(spectral_cube, [400, 800])
 
+    @pytest.mark.parametrize('ndim', [2, 3])
+    def test_zero_corner_pixel_is_not_extrapolated(self, ndim: int) -> None:
+        # A zero pixel must not divide by zero in the extrapolation kernel just
+        # because another pixel of the same set or cube has data. It stays zero,
+        # with zero uncertainty, and no raw NumPy warning is emitted.
+        nm = np.arange(500, 701, 5, dtype=float)
+        ramp = 1. + (nm - 500.) / 100.
+        shape = (nm.size, 2) if ndim == 2 else (nm.size, 2, 2)
+        data = np.zeros(shape)
+        if ndim == 2:
+            data[:, 0] = ramp
+        else:
+            data[:, 0, 0] = ramp
+        requested = np.arange(400, 801, 5, dtype=float)
+        # Cube uncertainty is dropped by default; keep it to check the
+        # uncertainty of the extrapolated zero pixels as well.
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            target = (
+                ac.SpectralSet(nm, data, np.full(shape, 0.1))
+                if ndim == 2
+                else ac.SpectralCube(nm, data, np.full(shape, 0.1))
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', RuntimeWarning)
+                result = ac.get_spectrometry(target, requested, overlap='extrapolate')
+        values = result.spectral_dist
+        assert np.isfinite(values).all()
+        zero_pixels = cast(npt.NDArray[np.float64], values[..., 1])
+        assert not zero_pixels.any()
+        uncertainty = result.uncertainty
+        assert uncertainty is not None
+        std = uncertainty.standard_deviation
+        blue_std = cast(npt.NDArray[np.float64], std[0][..., 1])
+        red_std = cast(npt.NDArray[np.float64], std[-1][..., 1])
+        assert not blue_std.any()
+        assert not red_std.any()
+
     def test_invalid_policy(self) -> None:
         spectrum = _spectrum(500, 700)
         with pytest.raises(ValueError, match='overlap must be'):

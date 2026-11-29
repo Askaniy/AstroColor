@@ -718,6 +718,8 @@ def extrapolating(
     Defines a (multi-dimensional) curve an intuitive continuation on the `x_arr`, if needed.
     `avg_steps` is a number of corner curve points to be averaged if the curve is not smooth.
     Averaging weights on this range grow linearly closer to the edge (from 0 to 1).
+    A zero corner pixel is not extrapolated: independently of the other pixels, it
+    stays zero (most likely it is a filter profile) with zero uncertainty.
     The exponential growth of uncertainty is completely arbitrary and needs to be investigated.
     """
     spatial_shape = y.shape[1:] # (,) for 1D; (n,) for 2D; (w, h) for 3D
@@ -748,7 +750,8 @@ def extrapolating(
             # Extrapolation to blue
             std1 = np.empty(0)
             x1 = np.arange(x_arr_0, x_0, step)
-            if not y_0.any():
+            zero_corner = cast(npt.NDArray[np.bool_], y_0 == 0)
+            if zero_corner.all():
                 # Corner point is zero -> no extrapolation needed: most likely it's a filter profile
                 y1 = np.zeros((x1.size, *spatial_shape))
                 if std is not None:
@@ -763,9 +766,17 @@ def extrapolating(
                     avg_weights = stretch(np.arange(-avg_steps, 0)[avg_steps-y_arr.shape[0]:], spatial_shape)
                     diff = np.average(np.diff(y_arr, axis=0), weights=avg_weights[:-1], axis=0)
                     corner_y = np.average(y_arr, weights=avg_weights, axis=0) - diff * avg_steps * weights_center_of_mass
-                y1 = custom_extrap(x1, diff/step, x_0, corner_y)
+                # Zero corner pixels would divide by zero in the kernel. Extrapolate
+                # them from a dummy corner and mask the result afterwards, so a mixed
+                # set or cube has no NaN and no raw RuntimeWarning.
+                safe_corner_y = np.where(zero_corner, 1., corner_y)
+                y1 = custom_extrap(x1, diff/step, x_0, safe_corner_y)
+                if zero_corner.any():
+                    y1[..., zero_corner] = 0.
                 if std is not None:
                     std1 = std_left + extrap_std(corner_y, np.arange(x_0-x_arr_0, 0, -step) - step)
+                    if zero_corner.any():
+                        std1 = np.where(zero_corner, 0., std1)
             x_blocks.append(x1)
             y_blocks.append(y1)
             if std is not None:
@@ -778,7 +789,8 @@ def extrapolating(
             # Extrapolation to red
             std1 = np.empty(0)
             x1 = np.arange(x_1, x_arr_1, step) + step
-            if not y_1.any():
+            zero_corner = cast(npt.NDArray[np.bool_], y_1 == 0)
+            if zero_corner.all():
                 # Corner point is zero -> no extrapolation needed: most likely it's a filter profile
                 y1 = np.zeros((x1.size, *spatial_shape))
                 if std is not None:
@@ -792,9 +804,14 @@ def extrapolating(
                     avg_weights = stretch(np.arange(avg_steps)[:y_arr.shape[0]] + 1, spatial_shape)
                     diff = np.average(np.diff(y_arr, axis=0), weights=avg_weights[1:], axis=0)
                     corner_y = np.average(y_arr, weights=avg_weights, axis=0) + diff * avg_steps * weights_center_of_mass
-                y1 = custom_extrap(x1, diff/step, x_1, corner_y)
+                safe_corner_y = np.where(zero_corner, 1., corner_y)
+                y1 = custom_extrap(x1, diff/step, x_1, safe_corner_y)
+                if zero_corner.any():
+                    y1[..., zero_corner] = 0.
                 if std is not None:
                     std1 = std_right + extrap_std(corner_y, np.arange(0, x_arr_1-x_1, step))
+                    if zero_corner.any():
+                        std1 = np.where(zero_corner, 0., std1)
             x_blocks.append(x1)
             y_blocks.append(y1)
             if std is not None:
