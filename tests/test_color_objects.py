@@ -856,22 +856,44 @@ class TestDisplaySettings:
         assert not np.all(np.isfinite(rendered))
         assert rendered_uncertainty is None
 
-    def test_render_drops_uncertainty_when_finite_factor_overflows(self):
+    @pytest.mark.parametrize(
+        ('values', 'standard_deviation', 'name'),
+        [
+            pytest.param(
+                np.array([1e-300, 0.5e-300, 0.2e-300]),
+                np.full(3, 1e-301),
+                'dark color',
+                id='factor-square',
+            ),
+            pytest.param(
+                np.array([1e-154, 0.5e-154, 0.2e-154]),
+                np.full(3, 1e154),
+                'large uncertainty',
+                id='scaled-variance',
+            ),
+        ],
+    )
+    def test_render_drops_uncertainty_when_scale_overflows(
+        self,
+        values: npt.NDArray[np.floating],
+        standard_deviation: npt.NDArray[np.floating],
+        name: str,
+    ):
         system = ac.default_color_system
         color = ac.ColorPoint(
-            np.array([1e-300, 0.5e-300, 0.2e-300]),
-            np.full(3, 1e-301),
+            values,
+            standard_deviation,
             color_system=system,
-            name='dark color',
+            name=name,
         )
 
-        with pytest.warns(NonFiniteScaleWarning, match='dark color'):
+        with pytest.warns(NonFiniteScaleWarning, match=name):
             rendered, uncertainty = color.render()
 
         assert uncertainty is None
         np.testing.assert_allclose(
             rendered,
-            ac.default_color_system.encode(np.array([1., 0.5, 0.2])),
+            system.encode(np.array([1., 0.5, 0.2])),
             rtol=1e-12,
         )
 

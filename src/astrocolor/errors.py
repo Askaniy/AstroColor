@@ -167,10 +167,10 @@ def non_finite_values_warning(
     _warn(msg + _name_suffix(name) + '.', NonFiniteValuesWarning)
 
 class NonFiniteScaleWarning(UserWarning):
-    """ The display scaling factor is non-finite or produces non-finite results. """
+    """ Display scaling produced non-finite values or uncertainty. """
 
 def non_finite_scale_warning(name: object = None) -> None:
-    msg = 'The display scaling factor is non-finite or produces non-finite results'
+    msg = 'Display scaling produced non-finite values or uncertainty'
     _warn(msg + _name_suffix(name) + '.', NonFiniteScaleWarning)
 
 class MissingDerivativeWarning(UserWarning):

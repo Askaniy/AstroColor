@@ -500,6 +500,25 @@ def test_scale_rejects_factor_whose_square_overflows():
         _ = uncertainty.scale(1e300)
 
 
+@pytest.mark.parametrize(
+    'uncertainty',
+    [
+        pytest.param(
+            Uncertainty.from_standard_deviation(np.array([1e154]), (1,)),
+            id='variance',
+        ),
+        pytest.param(
+            Uncertainty.from_covariance(np.array([[1e308]]), (1,)),
+            id='covariance',
+        ),
+    ],
+)
+def test_scale_rejects_result_overflow(uncertainty: Uncertainty):
+    # The factor and its square are finite, but the scaled result is not.
+    with pytest.raises(ValueError, match='overflows'):
+        _ = uncertainty.scale(10.)
+
+
 def test_combine_covariance_terms_handles_large_scalar_weights():
     result = combine_covariance_terms(1., 1e200, None, 1.)
 

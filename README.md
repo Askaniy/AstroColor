@@ -245,7 +245,7 @@ Display processing is controlled by `DisplaySettings`:
 
 `DEFAULT_SETTINGS` is the recommended display preset; `LINEAR_SETTINGS` disables both the transfer function and brightness normalization. Processing order is: color-system conversion, brightness normalization, scaling, then the transfer function.
 
-`render()` returns `(values, uncertainty)`. The uncertainty is propagated through every step by first-order linearization; the brightest value used by `maximize_brightness` is treated as a fixed constant. If the scale factor overflows or the transfer function does not provide an analytic derivative, a warning is emitted and `uncertainty` is `None`. It is also `None` when the color object has no uncertainty. `to_bit()` and `to_html()` use only the values. Examples:
+`render()` returns `(values, uncertainty)`. The uncertainty is propagated through every step by first-order linearization; the brightest value used by `maximize_brightness` is treated as a fixed constant. If display scaling makes the values non-finite, the scaled uncertainty overflows, or the transfer function does not provide an analytic derivative, a warning is emitted and `uncertainty` is `None`. It is also `None` when the color object has no uncertainty. `to_bit()` and `to_html()` use only the values. Examples:
 
 ```py
 color_obj = ac.get_color(ac.get_standard_spectrum('Sun'))

@@ -310,13 +310,13 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         Returns `(values, uncertainty)`; `uncertainty` is `None` when the
         object has no uncertainty.
 
-        A non-finite display scaling factor or non-finite scaled values produce
-        a warning. Non-finite stored values are replaced with zeros with a
+        Non-finite stored values are replaced with zeros with a
         `NonFiniteValuesWarning` before processing; the uncertainty is not
-        adjusted, so it may still describe the values before replacement. If
-        the uncertainty cannot be scaled because the factor or its square is
-        not finite, it is omitted with a warning. A transfer function without
-        an analytic derivative also produces a warning and `uncertainty=None`.
+        adjusted, so it may still describe the values before replacement.
+        Display scaling warns and drops the uncertainty when the factor or the
+        scaled values are non-finite, or when scaling the uncertainty would
+        overflow. A transfer function without an analytic derivative also
+        produces a warning and `uncertainty=None`.
         """
         color = self
         uncertainty = self.uncertainty

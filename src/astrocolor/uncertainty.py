@@ -716,7 +716,8 @@ class Uncertainty:
         factor; the compact representation stays compact.
 
         Raises:
-        - `ValueError`: if `factor` is not finite or its square overflows.
+        - `ValueError`: if `factor` is not finite, its square overflows, or
+          scaling overflows the stored variance or covariance.
         """
         factor = float(factor)
         if not np.isfinite(factor):
@@ -726,15 +727,22 @@ class Uncertainty:
             raise ValueError(
                 f'Scale factor {factor} is too large: its square is not finite.'
             )
-        with np.errstate(invalid='ignore', over='ignore'):
-            if self._variance is not None or Config.ignore_correlations:
-                return self.from_variance_unchecked(
-                    self.variance * squared, self._data_shape
+        # A finite factor and a finite square can still overflow an already
+        # large variance or covariance; raise instead of returning `inf`.
+        try:
+            with np.errstate(invalid='raise', over='raise'):
+                if self._variance is not None or Config.ignore_correlations:
+                    return self.from_variance_unchecked(
+                        self.variance * squared, self._data_shape
+                    )
+                covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
+                return self.from_covariance_unchecked(
+                    covariance * squared, self._data_shape
                 )
-            covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
-            return self.from_covariance_unchecked(
-                covariance * squared, self._data_shape
-            )
+        except FloatingPointError as exc:
+            raise ValueError(
+                f'Scaling by {factor} overflows the variance or covariance.'
+            ) from exc
 
     def _propagate_sparse(self, matrix: csr_matrix) -> Self:
         """ Applies a sparse linear operator without materializing it as dense. """
