@@ -33,6 +33,13 @@ SUN_NM = SUN.wavelength_nm
 SUN_SD = SUN.spectral_dist
 
 
+# Synthetic spectra in this module are deliberately narrower than the filters;
+# the overlap policy itself is covered by tests/test_measurements.py.
+pytestmark = pytest.mark.filterwarnings(
+    'ignore::astrocolor.errors.LowOverlapWarning'
+)
+
+
 def solar_filter() -> ac.Filter:
     """ Full CALSPEC Solar reference spectrum used for the bond albedo. """
     return ac.Filter(SUN_NM, SUN_SD, name='Sun filter [CALSPEC]')
@@ -77,7 +84,7 @@ def reconstruct_bvri(
     continuous = ac.get_spectrometry(
         photospectral,
         filter_set.wavelength_nm,
-        strictly=True,
+        clip=True,
     )
     return cast(
         ac.Photospectrum | ac.PhotospectralSet,

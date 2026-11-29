@@ -99,7 +99,9 @@ def test_filter_set_photometry_promotes_cross_filter_covariance(ubv_filterset: a
     std = np.full(nm.size, 0.1)
     spectrum = ac.Spectrum(nm, np.ones(nm.size), std)
 
-    photospectrum = ac.get_photometry(spectrum, ubv_filterset)
+    # The synthetic spectrum is narrower than UBV on purpose: this test pins
+    # the cross-filter covariance, not the extrapolation policy.
+    photospectrum = ac.get_photometry(spectrum, ubv_filterset, overlap='extrapolate')
 
     assert photospectrum.uncertainty is not None
     assert photospectrum.uncertainty.is_covariance
@@ -725,7 +727,7 @@ class TestSpectralOperationUncertaintyLoss:
 
         with pytest.warns(UncertaintyLossWarning, match='reconstruct_from_photometry'):
             reconstructed = ac.get_spectrometry(
-                photometry, ubv_filterset.wavelength_nm, strictly=True
+                photometry, ubv_filterset.wavelength_nm, clip=True
             )
 
         assert reconstructed.uncertainty is None
@@ -736,7 +738,7 @@ class TestSpectralOperationUncertaintyLoss:
 
         with pytest.warns(UncertaintyLossWarning, match='single-filter'):
             reconstructed = ac.get_spectrometry(
-                photometry, filter_set.wavelength_nm, strictly=True
+                photometry, filter_set.wavelength_nm, clip=True
             )
 
         assert reconstructed.uncertainty is None
@@ -749,7 +751,7 @@ class TestSpectralOperationUncertaintyLoss:
 
         with pytest.warns(UncertaintyLossWarning, match='reconstruct_from_photometry'):
             reconstructed = ac.get_spectrometry(
-                photometry, filter_set.wavelength_nm, strictly=True
+                photometry, filter_set.wavelength_nm, clip=True
             )
 
         assert reconstructed.spectral_dist.shape == (filter_set.wavelength_nm.size, 2)

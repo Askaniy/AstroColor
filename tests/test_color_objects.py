@@ -18,6 +18,12 @@ from astrocolor.errors import (
 
 from .color_oracles import srgb_decode_derivative, srgb_encode_derivative
 
+# Synthetic spectra in this module are deliberately narrower than the filters;
+# the overlap policy itself is covered by tests/test_measurements.py.
+pytestmark = pytest.mark.filterwarnings(
+    'ignore::astrocolor.errors.LowOverlapWarning'
+)
+
 
 class _SquareTransferFunction(ac.transfer_functions.TransferFunction):
     """ Custom curve without an analytic derivative. """

@@ -140,7 +140,7 @@ class PhotospectralObject(SpectralAxisObject):
     ):
         """
         Directly uses the provided wavelength grid to reconstruct a continuous
-        spectrum. Non-strict!
+        spectrum. Does not clip the result.
         See `get_spectrometry()` for the general case.
         """
         from .spectral_reconstruction import reconstruct_from_photometry
@@ -202,7 +202,8 @@ class PhotospectralObject(SpectralAxisObject):
 
         Uncertainty is combined when both operands are 1D. If the operation or
         an operand's reconstruction loses uncertainty, the operation emits a
-        single `UncertaintyLossWarning`.
+        single `UncertaintyLossWarning`. Extrapolation of an operand onto the
+        filter grid is reported by the regular overlap policy.
         """
         from .measurements import get_photometry, get_spectrometry
         from .spectral_objects import (
@@ -225,8 +226,8 @@ class PhotospectralObject(SpectralAxisObject):
         # warnings here and decide below whether any uncertainty was lost.
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', UncertaintyLossWarning)
-            left = get_spectrometry(self, target_nm, strictly=True)
-            right = get_spectrometry(other, target_nm, strictly=True)
+            left = get_spectrometry(self, target_nm, clip=True)
+            right = get_spectrometry(other, target_nm, clip=True)
         left_value, right_value = make_same_ndim(left.spectral_dist, right.spectral_dist)
         value = value_handling(left_value, right_value)
         higher = left if left.ndim >= right.ndim else right

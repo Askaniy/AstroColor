@@ -9,19 +9,21 @@ wavelength.
 
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import cast, overload
+from typing import Literal, cast, overload
 
 import numpy as np
 import numpy.typing as npt
 
 from astrocolor.errors import (
     InconsistentAxesError,
+    InsufficientOverlapError,
     NegativeStandardDeviationError,
     UnsupportedDimensionError,
+    low_overlap_warning,
 )
 
 from .auxiliary import parse_value_std
-from .filter_objects import Filter, FilterSet
+from .filter_objects import Filter, FilterObject, FilterSet
 from .photospectral_objects import (
     PhotospectralCube,
     PhotospectralObject,
@@ -32,12 +34,179 @@ from .physical_models import PhysicalModel
 from .spectral_objects import SpectralCube, SpectralObject, SpectralSet, Spectrum
 from .uncertainty import Uncertainty
 
+# How to handle a requested spectral range that is not covered by the source data.
+# `warn` extrapolates and emits `LowOverlapWarning`, `error` raises
+# `InsufficientOverlapError`, and `extrapolate` does the same silently.
+OverlapPolicy = Literal['warn', 'error', 'extrapolate']
+_OVERLAP_POLICIES: tuple[OverlapPolicy, ...] = ('warn', 'error', 'extrapolate')
+
+# Fraction of the requested interval (spectrometry) or transmission integral
+# (photometry) that may fall outside the source data before the overlap policy
+# reacts. Zero edges of filter profiles are already excluded by the
+# transmission weighting, so this tolerance covers genuinely missing support.
+_OVERLAP_TOLERANCE = 0.01
+
+
+def _validate_overlap(overlap: str) -> None:
+    """ Rejects an unknown overlap policy before any data work starts. """
+    if overlap not in _OVERLAP_POLICIES:
+        choices = ', '.join(repr(policy) for policy in _OVERLAP_POLICIES)
+        raise ValueError(f'overlap must be one of {choices}, not {overlap!r}')
+
+
+def _source_bounds(target: SpectralObject) -> tuple[float, float]:
+    """ Returns the first and last source wavelengths. """
+    return (
+        float(cast(int, target.wavelength_nm[0])),
+        float(cast(int, target.wavelength_nm[-1])),
+    )
+
+
+def _interval_coverage(
+    target: SpectralObject,
+    requested_min: float,
+    requested_max: float,
+) -> float:
+    """
+    Returns the fraction of the requested wavelength interval that is defined
+    in the source data, from 0 to 1.
+    """
+    source_min, source_max = _source_bounds(target)
+    width = requested_max - requested_min
+    if width <= 0:
+        return 1.0 if source_min <= requested_min <= source_max else 0.0
+    covered = min(requested_max, source_max) - max(requested_min, source_min)
+    return max(0.0, covered) / width
+
+
+def _filter_names(bandpass: FilterSet) -> list[object]:
+    """ Returns one name per band, falling back to positional labels. """
+    return [
+        name if (name := bandpass._name_at(index)) is not None else f'band {index}'  # pyright: ignore[reportPrivateUsage]
+        for index in range(len(bandpass))
+    ]
+
+
+def _band_coverages(
+    target: SpectralObject,
+    bandpass: Filter | FilterSet,
+) -> list[tuple[object, float]]:
+    """
+    Returns the transmission-weighted coverage of every band by the source
+    data, with the band name.
+
+    Coverage is measured from the transmission profile itself, not from the
+    filter grid: the zero edges of a normalized profile carry no weight and
+    must not count as missing data. Absolute weights also keep the metric
+    meaningful for profiles with negative values.
+    """
+    source_min, source_max = _source_bounds(target)
+    if isinstance(bandpass, Filter):
+        weights = cast(
+            npt.NDArray[np.floating],
+            np.abs(bandpass.spectral_dist.reshape(1, -1)),
+        )
+        band_nm = bandpass.wavelength_nm
+        names: list[object] = [
+            bandpass.name if bandpass.name is not None else 'band 0'
+        ]
+    else:
+        weights = cast(npt.NDArray[np.floating], np.abs(bandpass.spectral_dist.T))
+        band_nm = bandpass.wavelength_nm
+        names = _filter_names(bandpass)
+    inside = (band_nm >= source_min) & (band_nm <= source_max)
+    totals = weights.sum(axis=1)
+    # A zero-total profile is a stub or another degenerate result. It carries
+    # no transmission weight, so treat it as covered instead of dividing by zero.
+    fractions = np.ones_like(totals)
+    nonzero = cast(npt.NDArray[np.bool_], totals != 0)
+    _ = np.divide(
+        weights[:, inside].sum(axis=1), totals, out=fractions, where=nonzero
+    )
+    return [
+        (names[index], float(cast(float, fractions[index])))
+        for index in range(len(names))
+    ]
+
+
+def _report_overlap(
+    coverage: float,
+    subject: str,
+    target: SpectralObject,
+    overlap: OverlapPolicy,
+    also: str = '',
+) -> None:
+    """ Raises or warns according to the configured overlap policy. """
+    source_min, source_max = _source_bounds(target)
+    if overlap == 'error':
+        raise InsufficientOverlapError(
+            coverage, source_min, source_max, subject, target.name, also
+        )
+    low_overlap_warning(coverage, source_min, source_max, subject, target.name, also)
+
+
+def _check_spectrometry_overlap(
+    target: SpectralObject | PhotospectralObject | PhysicalModel,
+    requested_min: float,
+    requested_max: float,
+    overlap: OverlapPolicy,
+) -> None:
+    """
+    Checks that the requested interval is defined in the source data.
+
+    Analytic physical models are defined everywhere, filter profiles are
+    extended with zeros by design, and photospectral data are reconstructed
+    rather than extrapolated, so none of them has a coverage limit.
+    """
+    if overlap == 'extrapolate' or isinstance(
+        target, (FilterObject, PhotospectralObject, PhysicalModel)
+    ):
+        return
+    coverage = _interval_coverage(target, requested_min, requested_max)
+    if coverage >= 1. - _OVERLAP_TOLERANCE:
+        return
+    subject = f'the requested grid {requested_min:.0f}..{requested_max:.0f} nm'
+    _report_overlap(coverage, subject, target, overlap)
+
+
+def _check_photometry_overlap(
+    target: SpectralObject | PhotospectralObject,
+    bandpass: Filter | FilterSet,
+    overlap: OverlapPolicy,
+) -> None:
+    """
+    Checks that every band is defined in the source data.
+
+    The coverage is transmission-weighted, so the zero edges of a filter do not
+    count as missing data. Filters are checked individually because a filter set
+    may mix covered and uncovered bands.
+    """
+    if overlap == 'extrapolate' or isinstance(
+        target, (FilterObject, PhotospectralObject)
+    ):
+        return
+    insufficient = [
+        item for item in _band_coverages(target, bandpass)
+        if item[1] < 1. - _OVERLAP_TOLERANCE
+    ]
+    if not insufficient:
+        return
+    insufficient.sort(key=lambda item: item[1])
+    worst_name, worst_coverage = insufficient[0]
+    also = ', '.join(
+        f'"{band_name}" ({coverage:.1%})'
+        for band_name, coverage in insufficient[1:]
+    )
+    subject = f'the "{worst_name}" filter'
+    _report_overlap(worst_coverage, subject, target, overlap, also)
+
 
 @overload
 def get_spectrometry(
     target: Filter,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> Filter:
     ...
 
@@ -45,7 +214,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: FilterSet,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> FilterSet:
     ...
 
@@ -53,7 +223,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: Spectrum | PhysicalModel,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> Spectrum:
     ...
 
@@ -61,7 +232,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: SpectralSet,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralSet:
     ...
 
@@ -69,7 +241,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: SpectralCube,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralCube:
     ...
 
@@ -77,7 +250,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: Photospectrum,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> Spectrum:
     ...
 
@@ -85,7 +259,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: PhotospectralSet,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralSet:
     ...
 
@@ -93,7 +268,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: PhotospectralCube,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralCube:
     ...
 
@@ -101,7 +277,8 @@ def get_spectrometry(
 def get_spectrometry(
     target: PhotospectralObject,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralObject:
     ...
 
@@ -109,26 +286,41 @@ def get_spectrometry(
 def get_spectrometry(
     target: SpectralObject,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralObject:
     ...
 
 def get_spectrometry(
     target: SpectralObject | PhotospectralObject | PhysicalModel,
     requested_wavelengths: npt.ArrayLike,
-    strictly: bool = False
+    clip: bool = False,
+    overlap: OverlapPolicy = 'warn'
 ) -> SpectralObject:
     """
     Returns a new `Spectrum`/`SpectralSet`/`SpectralCube` object, guaranteeing that
     the specified wavelength range has been determined or reconstructed for it.
-    If `strictly=True`, then the new object is defined exclusively
-    on the specified wavelength range.
     Only the minimum and maximum wavelengths are extracted from the specified range,
     based on which a uniform grid is constructed.
 
+    If the source does not cover the requested range, the missing part is
+    extrapolated. The `overlap` policy controls whether that is reported. The
+    `clip` flag controls whether the result is finally limited to the requested
+    grid or keeps the grid produced by the source.
+
     Args:
     - requested_wavelengths: Wavelength values to determine at.
-    - strictly: If True, clip the result to the exact requested range.
+    - clip: If True, the result is defined exactly on the requested uniform
+      grid. If False (default), no final clipping is applied; the grid produced
+      by the source is kept, which may be wider than the request or extended.
+    - overlap: Reaction to a requested range that is not fully covered by the
+      source data. `'warn'` (default) extrapolates and emits
+      `LowOverlapWarning`, `'error'` raises `InsufficientOverlapError`, and
+      `'extrapolate'` extrapolates silently. A range is treated as covered when
+      at least 99% of its length lies inside the source data. Analytic physical
+      models, filter profiles, and photospectral data are exempt: the first are
+      defined everywhere, the second are extended with zeros by design, and the
+      third are reconstructed rather than extrapolated.
 
     Returns:
     - A new object with data determined at the specified wavelengths.
@@ -138,11 +330,20 @@ def get_spectrometry(
     >>> spectrum = get_spectrometry(photospectrum, [400, 700])
     ```
     """
+    _validate_overlap(overlap)
     nm_min, nm_max = target.get_extremal_grid_endpoints(requested_wavelengths)
     requested_wavelengths = target.uniform_grid(nm_min, nm_max)
+    # The uniform grid is wider than the raw request, so checking the raw
+    # endpoints would miss extrapolation at the rounded grid edges.
+    _check_spectrometry_overlap(
+        target,
+        float(cast(int, requested_wavelengths[0])),
+        float(cast(int, requested_wavelengths[-1])),
+        overlap,
+    )
     spectral_obj = target.determine_at_trusted_wavelengths(requested_wavelengths)
     # Spectral range clipping
-    if strictly and not np.array_equal(spectral_obj.wavelength_nm, requested_wavelengths):
+    if clip and not np.array_equal(spectral_obj.wavelength_nm, requested_wavelengths):
         spectral_obj.spectral_dist = spectral_obj.get_spectral_dist_at_wavelengths(nm_min, nm_max)
         spectral_obj.uncertainty = spectral_obj.get_uncertainty_at_wavelengths(nm_min, nm_max)
         spectral_obj.wavelength_nm = requested_wavelengths
@@ -181,55 +382,63 @@ def _aligned_spectral_data(
 @overload
 def get_photometry(
     target: Spectrum | Photospectrum,
-    bandpass: Filter
+    bandpass: Filter,
+    overlap: OverlapPolicy = 'warn'
 ) -> tuple[float, float | None]:
     ...
 
 @overload
 def get_photometry(
     target: SpectralSet | PhotospectralSet | SpectralCube | PhotospectralCube,
-    bandpass: Filter
+    bandpass: Filter,
+    overlap: OverlapPolicy = 'warn'
 ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
 @overload
 def get_photometry(
     target: SpectralObject | PhotospectralObject,
-    bandpass: Filter
+    bandpass: Filter,
+    overlap: OverlapPolicy = 'warn'
 ) -> tuple[float | npt.NDArray[np.floating], float | npt.NDArray[np.floating] | None]:
     ...
 
 @overload
 def get_photometry(
     target: Spectrum | Photospectrum,
-    bandpass: FilterSet
+    bandpass: FilterSet,
+    overlap: OverlapPolicy = 'warn'
 ) -> Photospectrum:
     ...
 
 @overload
 def get_photometry(
     target: SpectralSet | PhotospectralSet,
-    bandpass: FilterSet
+    bandpass: FilterSet,
+    overlap: OverlapPolicy = 'warn'
 ) -> PhotospectralSet:
     ...
 
 @overload
 def get_photometry(
     target: SpectralCube | PhotospectralCube,
-    bandpass: FilterSet
+    bandpass: FilterSet,
+    overlap: OverlapPolicy = 'warn'
 ) -> PhotospectralCube:
     ...
 
 @overload
 def get_photometry(
     target: SpectralObject | PhotospectralObject,
-    bandpass: FilterSet
+    bandpass: FilterSet,
+    overlap: OverlapPolicy = 'warn'
 ) -> Photospectrum | PhotospectralSet | PhotospectralCube:
     ...
 
 def get_photometry(
     target: SpectralObject | PhotospectralObject,
-    bandpass: Filter | FilterSet
+    bandpass: Filter | FilterSet,
+    overlap: OverlapPolicy = 'warn'
 ) -> tuple[float | npt.NDArray[np.floating], float | npt.NDArray[np.floating] | None] | PhotospectralObject:
     """
     Implementation of convolution between a (photo)spectral object and a filter or a filter set.
@@ -238,7 +447,23 @@ def get_photometry(
     With a single `Filter`, returns a `(value, error)` pair: scalars for 1D data,
     arrays over the spatial axes for sets and cubes. With a `FilterSet`, returns
     the corresponding `PhotospectralObject`.
+
+    When the source data do not cover a band, the missing part is extrapolated
+    before integration. The `overlap` policy controls whether that is reported:
+    `'warn'` (default) emits `LowOverlapWarning`, `'error'` raises
+    `InsufficientOverlapError`, and `'extrapolate'` stays silent. A band is
+    treated as covered when at least 99% of its transmission integral lies
+    inside the source data range, so the zero edges of a filter do not count as
+    missing. Filter profiles and photospectral data are exempt: the former are
+    zero-filled by design, and the latter are reconstructed rather than
+    extrapolated.
+
+    Args:
+    - target: (Photo)spectral data to measure.
+    - bandpass: Filter or filter set to integrate through.
+    - overlap: Reaction to a band that is not fully covered by `target`.
     """
+    _validate_overlap(overlap)
     if isinstance(target, PhotospectralObject) and isinstance(bandpass, FilterSet) and target.filter_set == bandpass:
         # The data is already measured in these filters: do not lose it to a reconstruction round trip.
         output = deepcopy(target)
@@ -246,7 +471,12 @@ def get_photometry(
         return output
     aligned = _aligned_spectral_data(target, bandpass)
     if aligned is None:
-        target = get_spectrometry(target, bandpass.wavelength_nm, strictly=True)
+        _check_photometry_overlap(target, bandpass, overlap)
+        # Coverage was already checked per band above. Suppress the interval
+        # check inside get_spectrometry so one call emits at most one warning.
+        target = get_spectrometry(
+            target, bandpass.wavelength_nm, clip=True, overlap='extrapolate'
+        )
         sd = target.spectral_dist
         uncertainty = target.uncertainty
     else:
@@ -293,7 +523,8 @@ def get_photometry(
 def scale_to_match_value(
     spectral_data: Spectrum | Photospectrum,
     filter_or_nm: Filter | str | float,
-    requested_value: float | Sequence[float | None] = 1
+    requested_value: float | Sequence[float | None] = 1,
+    overlap: OverlapPolicy = 'warn',
 ) -> Spectrum | Photospectrum:
     """
     Returns a new object that matches the query brightness value (1 by default)
@@ -304,6 +535,10 @@ def scale_to_match_value(
     multiplicative error of the scaled spectrum. Such an error cancels in
     scale-invariant quantities, including color indices, but contributes to
     absolute brightness.
+
+    `overlap` is forwarded to `get_photometry()`: if the band is not covered by
+    the data, the reference value itself would be an extrapolation. The default
+    warns; `'error'` refuses to scale, and `'extrapolate'` stays silent.
     """
     # Input data preparation
     bandpass = None
@@ -330,7 +565,7 @@ def scale_to_match_value(
         if value_std < 0:
             raise NegativeStandardDeviationError(spectral_data.name)
     # Synthetic measurement
-    current_value, _ = get_photometry(spectral_data, bandpass)
+    current_value, _ = get_photometry(spectral_data, bandpass, overlap=overlap)
     if current_value <= 0:
         # Prevents errors of dividing by zero and inversion
         return spectral_data

@@ -502,7 +502,7 @@ class SpectralObject(SpectralAxisObject):
         """
         Returns a copy covering the requested wavelength range, resampling or
         extrapolating only when the range extends beyond the current grid.
-        Non-strict. See `get_spectrometry()` for the general case.
+        Does not clip the result. See `get_spectrometry()` for the general case.
         """
         requested_wavelengths = np.asarray(requested_wavelengths)
         old_wavelengths = self.wavelength_nm
@@ -510,7 +510,7 @@ class SpectralObject(SpectralAxisObject):
             None if self.uncertainty is None else self.uncertainty.compact()
         )
         # No resampling or extrapolation is needed. Keeping the original
-        # covariance here is important: get_spectrometry(strictly=True)
+        # covariance here is important: get_spectrometry(clip=True)
         # clips the result afterwards, and its slicing preserves correlations.
         if (
             requested_wavelengths.size > 0

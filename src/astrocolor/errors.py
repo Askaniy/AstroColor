@@ -1,8 +1,9 @@
 """
 Library exceptions and warning helpers.
 
-The exceptions describe invalid dimensions, axes, uncertainties and filter
-lookups; the helpers emit warnings for recoverable data problems.
+The exceptions describe invalid dimensions, axes, uncertainties, filter
+lookups and insufficient spectral coverage; the helpers emit warnings for
+recoverable data problems.
 """
 
 import os
@@ -106,6 +107,43 @@ class FilterNetworkError(AstroColorError):
         if reason:
             msg += f': {reason}'
         super().__init__(msg)
+
+def _overlap_message(
+    coverage: float,
+    source_min: float,
+    source_max: float,
+    subject: str,
+    also: str,
+    *,
+    extrapolated: bool,
+) -> str:
+    """ Formats the shared body of the overlap error and warning. """
+    tail = 'is extrapolated' if extrapolated else 'would be extrapolated'
+    message = (
+        f'The data range {source_min:.0f}..{source_max:.0f} nm covers only '
+        f'{coverage:.1%} of {subject}; the rest {tail}'
+    )
+    if also:
+        message += f' (other bands below the tolerance: {also})'
+    return message
+
+class InsufficientOverlapError(AstroColorError, ValueError):
+    """ The source data do not cover the requested spectral range and extrapolation is forbidden. """
+
+    def __init__(
+        self,
+        coverage: float,
+        source_min: float,
+        source_max: float,
+        subject: str,
+        name: object = None,
+        also: str = '',
+    ):
+        message = _overlap_message(
+            coverage, source_min, source_max, subject, also, extrapolated=False
+        )
+        hint = 'Use overlap="extrapolate" to allow extrapolation.'
+        super().__init__(message + _name_suffix(name) + '. ' + hint)
 
 
 # Warnings
@@ -214,3 +252,19 @@ def invalid_phase_function_warning(count: int, name: object = None) -> None:
 def unsupported_phase_function_warning(model_name: str, name: object = None) -> None:
     msg = f'Phase function model "{model_name}" is not supported'
     _warn(msg + _name_suffix(name) + '.', PhaseFunctionWarning)
+
+class LowOverlapWarning(UserWarning):
+    """ The source data do not cover the requested spectral range; the rest is extrapolated. """
+
+def low_overlap_warning(
+    coverage: float,
+    source_min: float,
+    source_max: float,
+    subject: str,
+    name: object = None,
+    also: str = '',
+) -> None:
+    message = _overlap_message(
+        coverage, source_min, source_max, subject, also, extrapolated=True
+    )
+    _warn(message + _name_suffix(name) + '.', LowOverlapWarning)

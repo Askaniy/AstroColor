@@ -27,7 +27,7 @@ class PhysicalModel(UniformSpectralGrid):
         requested_wavelengths: npt.NDArray[np.integer]  # pyright: ignore[reportUnusedParameter]
     ) -> Spectrum:
         """
-        Directly uses the provided wavelength grid to create a new object. Non-strict!
+        Directly uses the provided wavelength grid to create a new object. Does not clip the result.
         See `get_spectrometry()` for the general case.
         Implemented in the inherited classes.
         """
@@ -63,7 +63,7 @@ class BlackBodyModel(PhysicalModel):
         requested_wavelengths: npt.NDArray[np.integer]
     ) -> Spectrum:
         """
-        Directly uses the provided wavelength grid to create a new object. Non-strict!
+        Directly uses the provided wavelength grid to create a new object. Does not clip the result.
         See `get_spectrometry()` for the general case.
         """
         doppler = 1

@@ -24,6 +24,7 @@ import astrocolor as ac
 from astrocolor import errors
 from astrocolor.errors import (
     ErasingCorrelationsWarning,
+    LowOverlapWarning,
     MissingDerivativeWarning,
     NonFiniteScaleWarning,
     NonFiniteValuesWarning,
@@ -145,6 +146,14 @@ _WARNING_CALLS: tuple[tuple[str, Callable[[], None], type[Warning]], ...] = (
         'unsupported_phase_function_warning',
         partial(errors.unsupported_phase_function_warning, 'model', 'demo'),
         PhaseFunctionWarning,
+    ),
+    (
+        'low_overlap_warning',
+        partial(
+            errors.low_overlap_warning,
+            0.5, 500., 700., 'the demo filter', 'demo',
+        ),
+        LowOverlapWarning,
     ),
 )
 
@@ -294,3 +303,23 @@ class TestPublicWarningLocations:
             _, uncertainty = color.render(settings)
         assert uncertainty is None
         _assert_single_warning_at(caught, line, MissingDerivativeWarning)
+
+    def test_photometry_extrapolation(self) -> None:
+        nm = np.arange(500, 701, 5, dtype=float)
+        spectrum = ac.Spectrum(nm, np.ones_like(nm))
+        filter_nm = np.arange(400, 801, 5, dtype=float)
+        band = ac.Filter(filter_nm, np.ones_like(filter_nm), name='box')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            line = _next_line()
+            _ = ac.get_photometry(spectrum, band)
+        _assert_single_warning_at(caught, line, LowOverlapWarning)
+
+    def test_spectrometry_extrapolation(self) -> None:
+        nm = np.arange(500, 701, 5, dtype=float)
+        spectrum = ac.Spectrum(nm, np.ones_like(nm))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            line = _next_line()
+            _ = ac.get_spectrometry(spectrum, [400, 800])
+        _assert_single_warning_at(caught, line, LowOverlapWarning)

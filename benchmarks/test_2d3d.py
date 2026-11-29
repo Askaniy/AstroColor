@@ -9,7 +9,12 @@ from pytest_benchmark.fixture import BenchmarkFixture
 
 import astrocolor as ac
 
-pytestmark = pytest.mark.benchmark(group='2D/3D')
+# The synthetic 400-700 nm spectra do not cover UBV by design; the overlap
+# policy is exercised in tests/test_measurements.py.
+pytestmark = [
+    pytest.mark.benchmark(group='2D/3D'),
+    pytest.mark.filterwarnings('ignore::astrocolor.errors.LowOverlapWarning'),
+]
 
 WIDTH = 100
 HEIGHT = 100

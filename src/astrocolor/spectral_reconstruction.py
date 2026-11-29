@@ -168,7 +168,7 @@ def reconstruct_from_photometry(
     filter_set = get_spectrometry(
         photospectral_obj.filter_set,
         requested_wavelengths,
-        strictly=False,
+        clip=False,
     )
     nm1 = filter_set.wavelength_nm
     if Config.ignore_uncertainty_for_cubes and photospectral_obj.ndim == 3:

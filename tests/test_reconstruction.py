@@ -27,7 +27,7 @@ def _reconstruct_1d(
 
 def test_flat_photospectrum_reconstruction(ubv_filterset: ac.FilterSet):
     photospectrum = ac.Photospectrum(ubv_filterset, (1, 1, 1), name='test photospectrum')
-    reconstructed = ac.get_spectrometry(photospectrum, ac.visible_range, strictly=True)
+    reconstructed = ac.get_spectrometry(photospectrum, ac.visible_range, clip=True)
     np.testing.assert_allclose(reconstructed.spectral_dist, np.ones(ac.visible_range.size))
 
 
@@ -51,7 +51,7 @@ def test_reconstruction_returns_plain_spectral_object(
     photometry = photospectral_type(ubv_filterset, np.ones(shape))
     nm = ubv_filterset.wavelength_nm
 
-    reconstructed = ac.get_spectrometry(photometry, nm, strictly=True)
+    reconstructed = ac.get_spectrometry(photometry, nm, clip=True)
 
     assert isinstance(reconstructed, plain_type)
     assert not hasattr(reconstructed, 'photospectral_obj')
@@ -78,7 +78,7 @@ def test_1d_reconstruction_propagates_uncertainty(ubv_filterset: ac.FilterSet):
         uncertainty=[0.05, 0.1, 0.2],
     )
 
-    reconstructed = ac.get_spectrometry(photometry, ubv_filterset.wavelength_nm, strictly=True)
+    reconstructed = ac.get_spectrometry(photometry, ubv_filterset.wavelength_nm, clip=True)
 
     assert reconstructed.uncertainty is not None
     assert reconstructed.standard_deviation is not None
@@ -88,7 +88,7 @@ def test_1d_reconstruction_propagates_uncertainty(ubv_filterset: ac.FilterSet):
 def test_flatten_reconstructed_cube(ubv_filterset: ac.FilterSet):
     nm = ubv_filterset.wavelength_nm
     cube = ac.PhotospectralCube(ubv_filterset, np.ones((3, 2, 2)), name='test cube')
-    reconstructed = ac.get_spectrometry(cube, nm, strictly=True)
+    reconstructed = ac.get_spectrometry(cube, nm, clip=True)
     assert isinstance(reconstructed, ac.SpectralCube)
 
     flattened = reconstructed.flatten()
@@ -172,7 +172,7 @@ def test_regularized_normal_matrix_is_symmetric_positive_definite(
     ubv_filterset: ac.FilterSet,
 ):
     nm = ubv_filterset.wavelength_nm
-    filter_set = ac.get_spectrometry(ubv_filterset, nm, strictly=False)
+    filter_set = ac.get_spectrometry(ubv_filterset, nm, clip=False)
     right_matrix = _regularized_normal_matrix(filter_set)
 
     np.testing.assert_allclose(right_matrix, right_matrix.T)
@@ -190,7 +190,7 @@ def test_nonnegative_nnls_matches_unconstrained_solve(ubv_filterset: ac.FilterSe
     assumption.
     """
     nm = ubv_filterset.wavelength_nm
-    filter_set = ac.get_spectrometry(ubv_filterset, nm, strictly=False)
+    filter_set = ac.get_spectrometry(ubv_filterset, nm, clip=False)
     right_matrix = _regularized_normal_matrix(filter_set)
     left_vector = filter_set.matrix.T @ np.array(VALID_COLUMN)
 
@@ -208,7 +208,7 @@ def test_constrained_projection_satisfies_kkt_without_mutating_input(
     ubv_filterset: ac.FilterSet,
 ):
     nm = ubv_filterset.wavelength_nm
-    filter_set = ac.get_spectrometry(ubv_filterset, nm, strictly=False)
+    filter_set = ac.get_spectrometry(ubv_filterset, nm, clip=False)
     right_matrix = _regularized_normal_matrix(filter_set)
     left_vector = filter_set.matrix.T @ np.array(NEGATIVE_COLUMN)
 

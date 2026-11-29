@@ -27,6 +27,12 @@ from astrocolor.uncertainty import (
     propagate_covariance,
 )
 
+# Synthetic spectra in this module are deliberately narrower than the filters;
+# the overlap policy itself is covered by tests/test_measurements.py.
+pytestmark = pytest.mark.filterwarnings(
+    'ignore::astrocolor.errors.LowOverlapWarning'
+)
+
 
 def product_covariance(
     mean_x: npt.ArrayLike,
@@ -57,7 +63,7 @@ def reconstruct(
     target_nm: npt.NDArray[np.integer]
 ):
     """ Reconstructs an object on the target grid. """
-    return ac.get_spectrometry(obj, target_nm, strictly=True)
+    return ac.get_spectrometry(obj, target_nm, clip=True)
 
 def align_spectral_dims(left: ac.Spectrum | ac.SpectralSet, right: ac.Spectrum | ac.SpectralSet):
     """ Aligns the lower-dimensional spectral distribution for broadcasting. """
@@ -851,7 +857,7 @@ class TestCovariance:
         spectrum = ac.Spectrum(nm, np.arange(1., nm.size + 1.), cov)
         bandpass = ac.Filter.get('Generic/Bessell.V')
         _, error = ac.get_photometry(spectrum, bandpass)
-        target = ac.get_spectrometry(spectrum, bandpass.wavelength_nm, strictly=True)
+        target = ac.get_spectrometry(spectrum, bandpass.wavelength_nm, clip=True)
         assert isinstance(target.covariance_matrix, np.ndarray)
         expected = target.nm_step**2 * cast(npt.NDArray[np.floating], np.einsum(
             'i,ij,j->', bandpass.spectral_dist, target.covariance_matrix, bandpass.spectral_dist
@@ -982,7 +988,7 @@ class TestCovarianceHandling:
 
         _, error = ac.get_photometry(obj, bandpass)
 
-        target = ac.get_spectrometry(obj, bandpass.wavelength_nm, strictly=True)
+        target = ac.get_spectrometry(obj, bandpass.wavelength_nm, clip=True)
         assert target.covariance_matrix is not None
         expected = cast(float, target.nm_step**2 * np.einsum(
             'i,ij,j->',

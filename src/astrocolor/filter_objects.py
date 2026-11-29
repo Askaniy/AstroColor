@@ -249,7 +249,7 @@ class FilterObject(SpectralObject):
 
         Profiles are normalized by construction, so this is idempotent for
         canonical objects. Renormalization is still performed because a profile
-        may have been clipped by `get_spectrometry(..., strictly=True)`.
+        may have been clipped by `get_spectrometry(..., clip=True)`.
         """
         # Calling the constructor here would re-enter `normalize()` and
         # `normalized()` recursively, so the result is built from the base
@@ -300,7 +300,7 @@ class FilterObject(SpectralObject):
     ) -> Self:
         """
         Extends the filter profile to cover the requested wavelength grid,
-        filling the new range with zeros. Non-strict.
+        filling the new range with zeros. Does not clip the result.
         See `get_spectrometry()` for the general case.
         """
         obj = deepcopy(self)

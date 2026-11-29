@@ -1,3 +1,6 @@
+"""Tests for spectrometry, photometry, scaling and the overlap policy."""
+
+import warnings
 from typing import assert_type, cast
 
 import numpy as np
@@ -5,27 +8,56 @@ import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
-from astrocolor.errors import NegativeStandardDeviationError
+from astrocolor.errors import (
+    InsufficientOverlapError,
+    LowOverlapWarning,
+    NegativeStandardDeviationError,
+)
+from astrocolor.measurements import OverlapPolicy
 from astrocolor.spectral_objects import SpectralObject
+
+_INVALID_OVERLAP: str = 'ignore'
+
+
+def _overlap_warnings(
+    caught: list[warnings.WarningMessage],
+) -> list[warnings.WarningMessage]:
+    return [item for item in caught if issubclass(item.category, LowOverlapWarning)]
+
+
+def _spectrum(lo: float, hi: float, power: float = 0.0) -> ac.Spectrum:
+    nm = np.arange(lo, hi + 1, 5, dtype=float)
+    return ac.Spectrum(nm, (nm / 500.) ** power)
+
+
+def _box(lo: float, hi: float, name: str = 'box') -> ac.Filter:
+    nm = np.arange(400, 801, 5, dtype=float)
+    profile = ((nm >= lo) & (nm <= hi)).astype(float)
+    return ac.Filter(nm, profile, name=name)
+
+
+def _far_filter() -> ac.Filter:
+    nm = np.arange(1000, 1101, 5, dtype=float)
+    return ac.Filter(nm, np.ones_like(nm), name='far')
 
 
 class TestGetSpectrometry:
 
     def test_filter(self, v_filter: ac.Filter):
-        spectrum = ac.get_spectrometry(v_filter, ac.visible_range, strictly=True)
+        spectrum = ac.get_spectrometry(v_filter, ac.visible_range, clip=True)
         assert spectrum.wavelength_nm.size == ac.visible_range.size
         spectrum = spectrum.zero_edged()
         np.testing.assert_equal(spectrum.wavelength_nm, v_filter.wavelength_nm)
         np.testing.assert_allclose(spectrum.spectral_dist, v_filter.spectral_dist)
 
     def test_filter_set(self, ubv_filterset: ac.FilterSet):
-        spectral_set = ac.get_spectrometry(ubv_filterset, ac.visible_range, strictly=True)
+        spectral_set = ac.get_spectrometry(ubv_filterset, ac.visible_range, clip=True)
         np.testing.assert_equal(spectral_set.wavelength_nm, ac.visible_range)
         for index, filter_id in enumerate(('U', 'B', 'V')):
             expected = ac.get_spectrometry(
                 ac.Filter.get(f'Generic/Bessell.{filter_id}'),
                 ac.visible_range,
-                strictly=True,
+                clip=True,
             )
             np.testing.assert_allclose(
                 spectral_set.spectral_dist[:, index],
@@ -35,13 +67,13 @@ class TestGetSpectrometry:
     def test_spectrum(self):
         u_filter = ac.Filter.get('Generic/Bessell.U')
         spectrum0 = ac.Spectrum(u_filter.wavelength_nm, u_filter.spectral_dist)
-        spectrum1 = ac.get_spectrometry(spectrum0, spectrum0.wavelength_nm, strictly=True)
+        spectrum1 = ac.get_spectrometry(spectrum0, spectrum0.wavelength_nm, clip=True)
         np.testing.assert_equal(spectrum1.wavelength_nm, spectrum0.wavelength_nm)
         np.testing.assert_allclose(spectrum1.spectral_dist, spectrum0.spectral_dist)
 
     def test_spectral_set(self, ubv_filterset: ac.FilterSet):
         spectral_set0 = ac.SpectralSet(ubv_filterset.wavelength_nm, ubv_filterset.spectral_dist)
-        spectral_set1 = ac.get_spectrometry(spectral_set0, spectral_set0.wavelength_nm, strictly=True)
+        spectral_set1 = ac.get_spectrometry(spectral_set0, spectral_set0.wavelength_nm, clip=True)
         np.testing.assert_equal(spectral_set1.wavelength_nm, spectral_set0.wavelength_nm)
         np.testing.assert_allclose(spectral_set1.spectral_dist, spectral_set0.spectral_dist)
 
@@ -50,7 +82,9 @@ class TestGetSpectrometry:
         nm = np.arange(500, 701, 5)
         spectrum = ac.Spectrum(nm, np.ones_like(nm))
         np.testing.assert_equal(
-            ac.get_spectrometry(spectrum, ac.visible_range, strictly=True).spectral_dist,
+            ac.get_spectrometry(
+                spectrum, ac.visible_range, clip=True, overlap='extrapolate'
+            ).spectral_dist,
             np.ones(ac.visible_range.size),
         )
 
@@ -196,3 +230,256 @@ class TestScaleToMatchValue:
         spectrum = ac.Spectrum(v_filter.wavelength_nm, np.ones(v_filter.wavelength_nm.size))
         with pytest.raises(ValueError, match='finite'):
             _ = ac.scale_to_match_value(spectrum, v_filter, (0.5, float('nan')))
+
+
+class TestPhotometryOverlap:
+
+    def test_full_coverage_is_silent(self) -> None:
+        # Shifted grids force the coverage check instead of `_aligned_spectral_data`.
+        spectrum = _spectrum(450, 750, power=-1.)
+        band = _box(500, 700)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            value, _ = ac.get_photometry(spectrum, band)
+        assert not _overlap_warnings(caught)
+        assert value > 0.
+
+    def test_partial_coverage_warns(self) -> None:
+        spectrum = _spectrum(500, 700, power=-1.)
+        band = _box(400, 800)
+        # The box has 81 nonzero points, 41 of them inside the source range.
+        assert 41 / 81 < 0.99
+        with pytest.warns(LowOverlapWarning, match='covers only') as record:
+            value, _ = ac.get_photometry(spectrum, band)
+        assert value > 0.
+        assert len(record) == 1
+        assert 'the rest is extrapolated' in str(record[0].message)
+
+    def test_partial_coverage_error(self) -> None:
+        spectrum = _spectrum(500, 700, power=-1.)
+        band = _box(400, 800)
+        with pytest.raises(InsufficientOverlapError, match='overlap="extrapolate"'):
+            _ = ac.get_photometry(spectrum, band, overlap='error')
+
+    def test_partial_coverage_extrapolate_is_silent(self) -> None:
+        spectrum = _spectrum(500, 700, power=-1.)
+        band = _box(400, 800)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(spectrum, band, overlap='extrapolate')
+        assert not _overlap_warnings(caught)
+
+    def test_zero_coverage_warns_and_returns_a_value(self) -> None:
+        # The fabricated value is not even zero: `custom_extrap()` can place a
+        # bump far from the data edge. The warning is the only signal.
+        spectrum = _spectrum(500, 700, power=-1.)
+        band = _far_filter()
+        with pytest.warns(LowOverlapWarning, match='covers only 0.0%'):
+            value, _ = ac.get_photometry(spectrum, band)
+        assert np.isfinite(value)
+
+    def test_zero_edge_filter_support_is_fully_covered(self) -> None:
+        # The Bessell V grid is 470..700 nm, but its transmission is non-zero
+        # only between 475 and 695. Range-based coverage would warn here; the
+        # transmission-weighted metric must not.
+        v_filter = ac.Filter.get('Generic/Bessell.V')
+        nonzero = np.nonzero(v_filter.spectral_dist)[0]
+        lo = float(v_filter.wavelength_nm[nonzero[0]])
+        hi = float(v_filter.wavelength_nm[nonzero[-1]])
+        spectrum = _spectrum(lo, hi)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(spectrum, v_filter)
+        assert not _overlap_warnings(caught)
+
+    def test_tolerance_boundary(self) -> None:
+        spectrum = _spectrum(500, 700)
+        nm = np.arange(400, 801, 5, dtype=float)
+
+        def with_tail(tail: float) -> ac.Filter:
+            profile = ((nm >= 500) & (nm <= 700)).astype(float)
+            profile[nm == 495] = tail
+            profile[nm == 705] = tail
+            return ac.Filter(nm, profile, name='tail')
+
+        small = with_tail(0.1)
+        large = with_tail(0.5)
+        # 41 in-range unit weights; the two out-of-range tails carry `tail` each.
+        assert 41 / (41 + 2 * 0.1) > 0.99
+        assert 41 / (41 + 2 * 0.5) < 0.99
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(spectrum, small)
+        assert not _overlap_warnings(caught)
+
+        with pytest.warns(LowOverlapWarning):
+            _ = ac.get_photometry(spectrum, large)
+
+    def test_filter_set_reports_all_affected_bands_in_one_warning(self) -> None:
+        spectrum = _spectrum(400, 700, power=-2.)
+        filter_set = ac.FilterSet.get('Generic/Bessell.U', 'Generic/Bessell.I')
+        with pytest.warns(LowOverlapWarning) as record:
+            _ = ac.get_photometry(spectrum, filter_set)
+        assert len(record) == 1
+        message = str(record[0].message)
+        assert 'Bessell.U' in message
+        assert 'other bands below the tolerance' in message
+        assert 'Bessell.I' in message
+
+    def test_two_and_three_dimensional_targets_warn(self) -> None:
+        nm = np.arange(500, 701, 5, dtype=float)
+        spectral_set = ac.SpectralSet(nm, np.ones((nm.size, 2)))
+        spectral_cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)))
+        band = _box(400, 800)
+        with pytest.warns(LowOverlapWarning):
+            _ = ac.get_photometry(spectral_set, band)
+        with pytest.warns(LowOverlapWarning):
+            _ = ac.get_photometry(spectral_cube, band)
+
+    def test_photospectral_target_is_exempt(self) -> None:
+        # Photospectral data are reconstructed, not extrapolated, so coverage
+        # of a wavelength grid is not defined for them.
+        ubv = ac.FilterSet.get('Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V')
+        photospectrum = ac.Photospectrum(ubv, [1., 2., 3.])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(photospectrum, ac.Filter.get('Generic/Bessell.V'))
+        assert not _overlap_warnings(caught)
+
+    def test_zero_total_filter_is_silent(self) -> None:
+        # Stub profiles have zero integral; coverage must not divide by zero.
+        spectrum = _spectrum(500, 550)
+        for band in (ac.Filter.stub(), ac.FilterSet.stub()):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                _ = ac.get_photometry(spectrum, band)
+            assert not caught
+
+    def test_invalid_policy(self) -> None:
+        spectrum = _spectrum(500, 700)
+        band = _box(400, 800)
+        with pytest.raises(ValueError, match='overlap must be'):
+            _ = ac.get_photometry(
+                spectrum, band, overlap=cast(OverlapPolicy, _INVALID_OVERLAP)
+            )
+
+
+class TestSpectrometryOverlap:
+
+    def test_default_does_not_clip(self) -> None:
+        spectrum = _spectrum(400, 700)
+        result = ac.get_spectrometry(spectrum, [500, 600])
+        np.testing.assert_equal(result.wavelength_nm, spectrum.wavelength_nm)
+
+    def test_grid_expansion_is_checked(self) -> None:
+        # [499, 697] rounds to the [495, 700] grid, so the raw request is
+        # 99.5% covered while the actual grid is only 97.6% covered.
+        spectrum = _spectrum(500, 700)
+        with pytest.warns(LowOverlapWarning, match='requested grid 495..700'):
+            result = ac.get_spectrometry(spectrum, [499, 697])
+        np.testing.assert_equal(result.wavelength_nm[[0, -1]], [495, 700])
+        with pytest.raises(InsufficientOverlapError):
+            _ = ac.get_spectrometry(spectrum, [499, 697], overlap='error')
+
+    def test_clip_true_returns_requested_grid(self) -> None:
+        spectrum = _spectrum(400, 700)
+        result = ac.get_spectrometry(spectrum, [552, 598], clip=True)
+        np.testing.assert_equal(result.wavelength_nm, np.arange(550, 601, 5))
+
+    def test_clip_false_returns_source_grid(self) -> None:
+        spectrum = _spectrum(400, 700)
+        result = ac.get_spectrometry(spectrum, [552, 598], clip=False)
+        np.testing.assert_equal(result.wavelength_nm, spectrum.wavelength_nm)
+
+    def test_clip_true_trims_a_wider_source(self) -> None:
+        spectrum = _spectrum(400, 700)
+        result = ac.get_spectrometry(spectrum, [500, 600], clip=True)
+        np.testing.assert_equal(result.wavelength_nm, np.arange(500, 601, 5))
+        np.testing.assert_allclose(result.spectral_dist, 1.)
+
+    def test_request_inside_the_source_is_silent(self) -> None:
+        spectrum = _spectrum(400, 700)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_spectrometry(spectrum, [500, 600])
+        assert not _overlap_warnings(caught)
+
+    def test_partial_overlap_warns(self) -> None:
+        spectrum = _spectrum(500, 700)
+        with pytest.warns(LowOverlapWarning, match='requested grid 400..800'):
+            result = ac.get_spectrometry(spectrum, [400, 800])
+        assert result.wavelength_nm[0] == 400
+        assert result.wavelength_nm[-1] == 800
+
+    def test_partial_overlap_error(self) -> None:
+        spectrum = _spectrum(500, 700)
+        with pytest.raises(InsufficientOverlapError, match='overlap="extrapolate"'):
+            _ = ac.get_spectrometry(spectrum, [400, 800], overlap='error')
+
+    def test_partial_overlap_extrapolate_is_silent(self) -> None:
+        spectrum = _spectrum(500, 700)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_spectrometry(spectrum, [400, 800], overlap='extrapolate')
+        assert not _overlap_warnings(caught)
+
+    def test_physical_model_is_exempt(self) -> None:
+        model = ac.physical_models.BlackBodyModel(7000)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_spectrometry(model, [100, 2000])
+        assert not _overlap_warnings(caught)
+
+    def test_filter_is_exempt(self) -> None:
+        v_filter = ac.Filter.get('Generic/Bessell.V')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_spectrometry(v_filter, ac.visible_range)
+        assert not _overlap_warnings(caught)
+
+    def test_photospectral_object_is_exempt(self) -> None:
+        ubv = ac.FilterSet.get('Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V')
+        photospectrum = ac.Photospectrum(ubv, [1., 2., 3.])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_spectrometry(photospectrum, [400, 700])
+        assert not _overlap_warnings(caught)
+
+    def test_two_and_three_dimensional_targets_warn(self) -> None:
+        nm = np.arange(500, 701, 5, dtype=float)
+        spectral_set = ac.SpectralSet(nm, np.ones((nm.size, 2)))
+        spectral_cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)))
+        with pytest.warns(LowOverlapWarning):
+            _ = ac.get_spectrometry(spectral_set, [400, 800])
+        with pytest.warns(LowOverlapWarning):
+            _ = ac.get_spectrometry(spectral_cube, [400, 800])
+
+    def test_invalid_policy(self) -> None:
+        spectrum = _spectrum(500, 700)
+        with pytest.raises(ValueError, match='overlap must be'):
+            _ = ac.get_spectrometry(
+                spectrum, [400, 800], overlap=cast(OverlapPolicy, _INVALID_OVERLAP)
+            )
+
+
+class TestScaleToMatchValueOverlap:
+
+    def test_policy_is_forwarded(self) -> None:
+        spectrum = _spectrum(500, 700, power=-1.)
+        band = _box(400, 800)
+        with pytest.raises(InsufficientOverlapError):
+            _ = ac.scale_to_match_value(spectrum, band, overlap='error')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.scale_to_match_value(spectrum, band, overlap='extrapolate')
+        assert not _overlap_warnings(caught)
+
+
+def test_photometry_does_not_duplicate_the_spectrometry_warning() -> None:
+    spectrum = _spectrum(500, 700, power=-1.)
+    band = _box(400, 800)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        _ = ac.get_photometry(spectrum, band)
+    assert len(_overlap_warnings(caught)) == 1
