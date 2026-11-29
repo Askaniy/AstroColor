@@ -4,6 +4,13 @@ Shared fixtures and isolation for the benchmark suite.
 Benchmarks are not collected by the normal test run (see ``testpaths`` in
 ``pyproject.toml``); run them explicitly with
 ``pytest benchmarks --benchmark-only``.
+
+The session-wide ``ignore_uncertainty_for_cubes=True`` keeps the cube
+benchmarks comparable with the common production path and avoids allocating
+uncertainties that non-uncertainty measurements do not use. It must not leak
+into a measurement of cube uncertainty: such a benchmark should request
+``include_cube_uncertainty`` (a local override) instead of changing the flag
+for the whole session.
 """
 
 from collections.abc import Generator
@@ -52,6 +59,26 @@ def ubv_filter_set() -> FilterSet:
 def srgb() -> ColorSystem:
     """The default sRGB color system."""
     return default_color_system
+
+
+@pytest.fixture(scope='session')
+def equivalent_srgb(srgb: ColorSystem) -> ColorSystem:
+    """A distinct object with the same matrices as ``srgb`` (the fast path)."""
+    return ColorSystem(srgb.color_space, srgb.adaptation_white_point)
+
+
+@pytest.fixture()
+def include_cube_uncertainty() -> Generator[None]:
+    """Measure cube uncertainty without changing the session-wide flag."""
+    with Config.override(ignore_uncertainty_for_cubes=False):
+        yield
+
+
+@pytest.fixture()
+def ignore_correlations() -> Generator[None]:
+    """Measure the compact path without changing the session-wide flag."""
+    with Config.override(ignore_correlations=True):
+        yield
 
 
 @pytest.fixture(scope='session')

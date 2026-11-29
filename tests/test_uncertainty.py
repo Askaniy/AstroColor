@@ -145,6 +145,30 @@ def test_cube_uncertainty_is_ignored_by_default(monkeypatch: pytest.MonkeyPatch)
     assert cube.covariance_matrix is None
 
 
+def test_cube_uncertainty_respects_config_override():
+    # The flag is read when the cube is constructed: a local override must both
+    # keep the uncertainty and restore the previous value after the block.
+    nm = np.arange(500, 521, 5)
+    values = np.ones((nm.size, 2, 2))
+    std = np.full_like(values, 0.1)
+    original = ac.Config.ignore_uncertainty_for_cubes
+
+    with ac.Config.override(ignore_uncertainty_for_cubes=False):
+        cube = ac.SpectralCube(nm, values, std)
+        assert ac.Config.ignore_uncertainty_for_cubes is False
+        assert cube.uncertainty is not None
+        assert not cube.uncertainty.is_covariance
+
+        with ac.Config.override(ignore_uncertainty_for_cubes=True):
+            assert ac.Config.ignore_uncertainty_for_cubes is True
+            ignored = ac.SpectralCube(nm, values, std)
+            assert ignored.uncertainty is None
+
+        assert ac.Config.ignore_uncertainty_for_cubes is False
+
+    assert ac.Config.ignore_uncertainty_for_cubes is original
+
+
 def test_shared_covariance_survives_scalar_arithmetic():
     nm = np.arange(500, 521, 5)
     covariance = np.eye(nm.size) * 0.01

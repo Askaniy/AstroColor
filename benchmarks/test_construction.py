@@ -31,6 +31,13 @@ def values_cube(
 
 
 @pytest.fixture(scope='session')
+def std_cube(
+    values_cube: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    return np.full_like(values_cube, 0.01)
+
+
+@pytest.fixture(scope='session')
 def spectral_set(
     nm: npt.NDArray[np.floating],
     values_2d: npt.NDArray[np.floating],
@@ -84,6 +91,19 @@ def test_spectral_cube_construction(
     values_cube: npt.NDArray[np.floating],
 ) -> None:
     benchmark(ac.SpectralCube, nm, values_cube)
+
+
+def test_spectral_cube_construction_with_uncertainty(
+    benchmark: BenchmarkFixture,
+    nm: npt.NDArray[np.floating],
+    values_cube: npt.NDArray[np.floating],
+    std_cube: npt.NDArray[np.floating],
+    include_cube_uncertainty: None,
+) -> None:
+    # The session fixture ignores cube uncertainty; measure the real path.
+    assert include_cube_uncertainty is None
+    assert not ac.Config.ignore_uncertainty_for_cubes
+    benchmark(ac.SpectralCube, nm, values_cube, std_cube)
 
 
 def test_filter_construction(
