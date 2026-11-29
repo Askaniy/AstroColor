@@ -35,31 +35,6 @@ def spectra(nm: npt.NDArray[np.floating]) -> dict[str, ac.Spectrum]:
 
 
 @pytest.fixture(scope='session')
-def color_values() -> npt.NDArray[np.floating]:
-    return np.array([0.2, 0.3, 0.4])
-
-
-@pytest.fixture(scope='session')
-def color_uncertainties() -> dict[str, npt.NDArray[np.floating]]:
-    std = np.array([0.01, 0.02, 0.03])
-    return {
-        'compact': std,
-        'full': np.diag(std**2),
-    }
-
-
-@pytest.fixture(scope='session')
-def color_points(
-    color_values: npt.NDArray[np.floating],
-    color_uncertainties: dict[str, npt.NDArray[np.floating]],
-) -> dict[str, ac.ColorPoint]:
-    return {
-        name: ac.ColorPoint(color_values, uncertainty)
-        for name, uncertainty in color_uncertainties.items()
-    }
-
-
-@pytest.fixture(scope='session')
 def covariance_121(
     nm: npt.NDArray[np.floating],
 ) -> npt.NDArray[np.floating]:
@@ -98,7 +73,7 @@ def test_scalar_multiply(
     representation: str,
 ) -> None:
     spectrum = spectra[representation]
-    benchmark(lambda: spectrum * 2)
+    benchmark(spectrum.__mul__, 2)
 
 
 @REPRESENTATIONS
@@ -108,7 +83,7 @@ def test_scalar_division(
     representation: str,
 ) -> None:
     spectrum = spectra[representation]
-    benchmark(lambda: spectrum / 2)
+    benchmark(spectrum.__truediv__, 2)
 
 
 @REPRESENTATIONS
@@ -118,7 +93,7 @@ def test_addition(
     representation: str,
 ) -> None:
     spectrum = spectra[representation]
-    benchmark(lambda: spectrum + spectrum)
+    benchmark(spectrum.__add__, spectrum)
 
 
 @REPRESENTATIONS
@@ -138,7 +113,7 @@ def test_photometry_v(
     representation: str,
 ) -> None:
     spectrum = spectra[representation]
-    benchmark(lambda: ac.get_photometry(spectrum, v_filter))
+    benchmark(ac.get_photometry, spectrum, v_filter)
 
 
 @REPRESENTATIONS
@@ -150,26 +125,6 @@ def test_color_point_construction(
 ) -> None:
     uncertainty = color_uncertainties[representation]
     benchmark(ac.ColorPoint, color_values, uncertainty)
-
-
-@REPRESENTATIONS
-def test_color_point_to_srgb(
-    benchmark: BenchmarkFixture,
-    color_points: dict[str, ac.ColorPoint],
-    srgb: ac.ColorSystem,
-    representation: str,
-) -> None:
-    color_point = color_points[representation]
-    benchmark(lambda: color_point.to_color_system(srgb))
-
-
-@REPRESENTATIONS
-def test_render_color_point(
-    benchmark: BenchmarkFixture,
-    color_points: dict[str, ac.ColorPoint],
-    representation: str,
-) -> None:
-    benchmark(color_points[representation].render)
 
 
 def test_covariance_validation_shared(

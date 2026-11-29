@@ -64,28 +64,28 @@ def test_add_cubes(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: spectral_cube + spectral_cube)
+    benchmark(spectral_cube.__add__, spectral_cube)
 
 
 def test_multiply_cube_by_scalar(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: spectral_cube * 2)
+    benchmark(spectral_cube.__mul__, 2)
 
 
 def test_divide_cube_by_scalar(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: spectral_cube / 2)
+    benchmark(spectral_cube.__truediv__, 2)
 
 
 def test_divide_cube_by_cube(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: spectral_cube / spectral_cube)
+    benchmark(spectral_cube.__truediv__, spectral_cube)
 
 
 def test_normalize_cube(
@@ -106,14 +106,14 @@ def test_downscale_cube(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: spectral_cube.downscale(1000))
+    benchmark(spectral_cube.downscale, 1000)
 
 
 def test_add_spectral_sets(
     benchmark: BenchmarkFixture,
     spectral_set: ac.SpectralSet,
 ) -> None:
-    benchmark(lambda: spectral_set + spectral_set)
+    benchmark(spectral_set.__add__, spectral_set)
 
 
 def test_photometry_v_cube(
@@ -121,7 +121,7 @@ def test_photometry_v_cube(
     spectral_cube: ac.SpectralCube,
     v_filter: ac.Filter,
 ) -> None:
-    benchmark(lambda: ac.get_photometry(spectral_cube, v_filter))
+    benchmark(ac.get_photometry, spectral_cube, v_filter)
 
 
 def test_photometry_ubv_cube(
@@ -129,7 +129,7 @@ def test_photometry_ubv_cube(
     spectral_cube: ac.SpectralCube,
     ubv_filter_set: ac.FilterSet,
 ) -> None:
-    benchmark(lambda: ac.get_photometry(spectral_cube, ubv_filter_set))
+    benchmark(ac.get_photometry, spectral_cube, ubv_filter_set)
 
 
 def test_photometry_v_set(
@@ -137,7 +137,7 @@ def test_photometry_v_set(
     spectral_set: ac.SpectralSet,
     v_filter: ac.Filter,
 ) -> None:
-    benchmark(lambda: ac.get_photometry(spectral_set, v_filter))
+    benchmark(ac.get_photometry, spectral_set, v_filter)
 
 
 def test_reconstruct_photospectral_cube(
@@ -146,21 +146,21 @@ def test_reconstruct_photospectral_cube(
     ubv_filter_set: ac.FilterSet,
 ) -> None:
     wavelengths = ubv_filter_set.wavelength_nm
-    benchmark(lambda: ac.get_spectrometry(photospectral_cube, wavelengths))
+    benchmark(ac.get_spectrometry, photospectral_cube, wavelengths)
 
 
 def test_color_line_from_spectral_set(
     benchmark: BenchmarkFixture,
     spectral_set: ac.SpectralSet,
 ) -> None:
-    benchmark(lambda: ac.ColorLine.from_spectral_data(spectral_set))
+    benchmark(ac.ColorLine.from_spectral_data, spectral_set)
 
 
 def test_color_image_from_spectral_cube(
     benchmark: BenchmarkFixture,
     spectral_cube: ac.SpectralCube,
 ) -> None:
-    benchmark(lambda: ac.ColorImage.from_spectral_data(spectral_cube))
+    benchmark(ac.ColorImage.from_spectral_data, spectral_cube)
 
 
 def test_color_image_to_srgb(
@@ -168,7 +168,7 @@ def test_color_image_to_srgb(
     color_image: ac.ColorImage,
     srgb: ac.ColorSystem,
 ) -> None:
-    benchmark(lambda: color_image.to_color_system(srgb))
+    benchmark(color_image.to_color_system, srgb)
 
 
 def test_render_color_image(
