@@ -83,6 +83,14 @@ class NonFiniteCovarianceError(AstroColorError, ValueError):
     def __init__(self, name: object = None):
         super().__init__(f'Covariance matrix contains non-finite values{_name_suffix(name)}.')
 
+class AsymmetricCovarianceError(AstroColorError, ValueError):
+    def __init__(self, name: object = None):
+        super().__init__(f'Covariance matrix is not symmetric{_name_suffix(name)}.')
+
+class IndefiniteCovarianceError(AstroColorError, ValueError):
+    def __init__(self, name: object = None):
+        super().__init__(f'Covariance matrix is not positive semidefinite{_name_suffix(name)}.')
+
 class UncertaintyOverflowError(AstroColorError, ValueError):
     """ An uncertainty operation produced a non-finite variance or covariance. """
 

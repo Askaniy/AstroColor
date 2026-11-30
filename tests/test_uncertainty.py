@@ -8,6 +8,7 @@ import pytest
 
 import astrocolor as ac
 from astrocolor.errors import (
+    AsymmetricCovarianceError,
     InconsistentDerivativeShapeError,
     NegativeStandardDeviationError,
     NegativeVarianceError,
@@ -398,6 +399,17 @@ def test_non_finite_covariance_raises_typed_error(
 
 class TestCovarianceTolerance:
     """ Regression tests for the relative tolerance of negative variances. """
+
+    def test_asymmetric_covariance_is_rejected_at_construction(self):
+        covariance = np.array([[1., 0.5], [0., 1.]])
+        with pytest.raises(AsymmetricCovarianceError, match='not symmetric'):
+            _ = Uncertainty.from_covariance(covariance, (2,))
+
+    def test_validate_rechecks_symmetry_for_unchecked_covariance(self):
+        covariance = np.array([[1., 0.5], [0., 1.]])
+        uncertainty = Uncertainty.from_covariance_unchecked(covariance, (2,))
+        with pytest.raises(AsymmetricCovarianceError, match='not symmetric'):
+            uncertainty.validate((2,))
 
     def test_tolerated_negative_variance_is_zeroed(self):
         covariance = np.diag([1., 2., 4.])

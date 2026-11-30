@@ -132,3 +132,17 @@ def test_render_color_image_with_uncertainty(
     color_image: ac.ColorImage,
 ) -> None:
     benchmark(color_image.render)
+
+
+def test_error_colors_color_point(
+    benchmark: BenchmarkFixture,
+    color_points: dict[str, ac.ColorPoint],
+) -> None:
+    benchmark(color_points['full'].error_colors)
+
+
+def test_error_colors_color_image(
+    benchmark: BenchmarkFixture,
+    color_image: ac.ColorImage,
+) -> None:
+    benchmark(color_image.error_colors)

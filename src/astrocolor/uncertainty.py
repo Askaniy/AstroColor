@@ -14,6 +14,14 @@ to avoid that allocation.
 are reduced to their diagonal, and operations on an existing full-covariance
 object produce compact results. The flag is read at construction/operation
 time; the stored representation of the source object is not changed.
+
+Covariance validation policy. Construction and `validate()` check the cheap
+invariants: shape, finiteness, symmetry and non-negative diagonal. Full
+positive semidefiniteness is checked only by `principal_axes()`, which already
+performs an eigendecomposition. A full PSD check at construction would be
+O(n**3) per matrix, including batched spatial axes, and would dominate common
+spectral operations. `from_covariance_unchecked()` is therefore a trusted
+internal API: callers must provide a valid covariance.
 """
 
 from math import ceil, prod, sqrt
@@ -28,9 +36,11 @@ from .algebra import broadcast_means
 from .auxiliary import COVARIANCE_RTOL
 from .config import Config
 from .errors import (
+    AsymmetricCovarianceError,
     InconsistentDerivativeShapeError,
     InconsistentUncertaintyShapeError,
     InconsistentUncertaintySizeError,
+    IndefiniteCovarianceError,
     NegativeStandardDeviationError,
     NegativeVarianceError,
     NonFiniteCovarianceError,
@@ -213,6 +223,76 @@ def combine_covariance_terms(
     return cast(npt.NDArray[np.floating], np.asarray(covariance)) if not np.allclose(covariance, 0) else None
 
 
+def _check_covariance_symmetry(
+    covariance: npt.NDArray[np.floating],
+    name: object = None
+) -> None:
+    """
+    Rejects a covariance matrix that is not symmetric within roundoff.
+
+    The comparison is relative to the largest entry of the same matrix, so the
+    tolerance is meaningful for tiny and huge covariances alike.
+    """
+    if covariance.size == 0:
+        return
+    transposed = np.swapaxes(covariance, 0, 1)
+    scale = np.max(np.abs(covariance), axis=(0, 1), keepdims=True)
+    if np.any(np.abs(covariance - transposed) > COVARIANCE_RTOL * scale):
+        raise AsymmetricCovarianceError(name)
+
+
+def _eigh_covariance(
+    covariance: npt.NDArray[np.floating],
+    data_shape: tuple[int, ...],
+    name: object
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]]:
+    """
+    Decomposes a validated shared `(n, n)` or batched covariance.
+
+    Eigenvalues are returned in descending order. Small negative eigenvalues
+    caused by roundoff are clamped to zero; a substantially indefinite matrix
+    raises `IndefiniteCovarianceError`.
+    """
+    n = data_shape[0]
+    spatial_shape = data_shape[1:]
+    if n == 0:
+        return (
+            np.empty((0, *spatial_shape), dtype=np.float64),
+            np.empty((0, 0, *spatial_shape), dtype=np.float64),
+        )
+    _check_covariance_symmetry(covariance, name)
+    shared = covariance.ndim == 2
+    matrix = covariance if shared else np.moveaxis(covariance, (0, 1), (-2, -1))
+    transposed = np.swapaxes(matrix, -2, -1)
+    # Remove roundoff-level asymmetry before LAPACK, which reads only one
+    # triangle and would otherwise silently ignore the other one.
+    # Halve before adding: a covariance entry near the float maximum would
+    # otherwise overflow in `matrix + transposed` even when it is diagonal.
+    matrix = 0.5 * matrix + 0.5 * transposed
+    try:
+        values, vectors = np.linalg.eigh(matrix)
+    except np.linalg.LinAlgError as exc:
+        raise IndefiniteCovarianceError(name) from exc
+    value_scale = np.max(np.abs(values), axis=-1, keepdims=True)
+    if np.any(values < -COVARIANCE_RTOL * value_scale):
+        raise IndefiniteCovarianceError(name)
+    values = np.maximum(values, 0.)
+    # `eigh` returns ascending eigenvalues; the public contract is descending.
+    values = values[..., ::-1]
+    vectors = vectors[..., ::-1]
+    eigenvalues = np.moveaxis(values, -1, 0)
+    eigenvectors = np.moveaxis(vectors, (-2, -1), (0, 1))
+    if shared:
+        # Perf: decompose once and broadcast over pixels instead of repeating
+        # the `eigh` call for every spatial element of a shared covariance.
+        eigenvalues = _broadcast_to_shape(eigenvalues, (n, *spatial_shape))
+        eigenvectors = _broadcast_to_shape(eigenvectors, (n, n, *spatial_shape))
+    return (
+        cast(npt.NDArray[np.floating], eigenvalues),
+        cast(npt.NDArray[np.floating], eigenvectors),
+    )
+
+
 class Uncertainty:
     """
     Measurement uncertainty of a (photo)spectral object.
@@ -316,8 +396,11 @@ class Uncertainty:
 
         Negative diagonal entries within the roundoff tolerance are treated as
         zero, so the resulting object always has non-negative variances. The
-        matrix is validated even when `Config.ignore_correlations=True` and
-        then reduced to its diagonal.
+        matrix is checked for shape, finiteness, symmetry and non-negative
+        diagonal, even when `Config.ignore_correlations=True`; it is then
+        reduced to its diagonal. Positive semidefiniteness is checked lazily
+        by `principal_axes()`, because a full eigendecomposition would be too
+        expensive for every covariance construction.
         """
         covariance = np.array(covariance_matrix, dtype=np.float64)
         diagonal = cls._validate_covariance(covariance, data_shape, name)
@@ -364,12 +447,20 @@ class Uncertainty:
         data_shape: tuple[int, ...],
         name: object = None
     ) -> npt.NDArray[np.floating]:
+        """
+        Checks the cheap covariance invariants and returns the diagonal.
+
+        Shape, finiteness, symmetry and non-negative diagonal are checked here.
+        Full positive semidefiniteness is deliberately deferred to
+        `principal_axes()`; see the module docstring for the cost rationale.
+        """
         n = data_shape[0]
         expected_shape = (n, n, *data_shape[1:])
         if covariance.shape not in (expected_shape, (n, n)):
             raise InconsistentUncertaintyShapeError(covariance.shape, expected_shape, name)
         if not np.all(np.isfinite(covariance)):
             raise NonFiniteCovarianceError(name)
+        _check_covariance_symmetry(covariance, name)
         # The largest variance of the same spatial element sets the local
         # scale. Off-diagonal entries are deliberately excluded: a huge
         # correlation must not excuse a negative variance, and a per-element
@@ -378,13 +469,18 @@ class Uncertainty:
             npt.NDArray[np.floating],
             np.einsum('ii...->i...', covariance),
         )
+        if n == 0:
+            return diagonal
         scale = np.max(np.abs(diagonal), axis=0)
         if (diagonal < -COVARIANCE_RTOL * scale).any():
             raise NegativeVarianceError(name)
         return diagonal
 
     def validate(self, data_shape: tuple[int, ...], name: object = None) -> None:
-        """ Checks that the storage matches the shape of the data it describes. """
+        """
+        Checks the storage against `data_shape` and revalidates the cheap
+        covariance invariants. Full PSD is checked by `principal_axes()`.
+        """
         n = data_shape[0]
         if self.spectral_size != n:
             raise InconsistentUncertaintySizeError(self.spectral_size, n, name)
@@ -474,6 +570,60 @@ class Uncertainty:
         if self._covariance_matrix is not None:
             return self._covariance_matrix
         return cast(npt.NDArray[np.floating], self._variance)
+
+    def principal_axes(
+        self,
+        name: object = None,
+    ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]]:
+        """
+        Returns the eigenvalues and eigenvectors of the covariance matrix.
+
+        The covariance is decomposed as `C = V diag(eigenvalues) V.T`, with
+        eigenvalues sorted in descending order. `eigenvectors[:, i, ...]` is
+        the unit eigenvector of `eigenvalues[i, ...]`.
+
+        A compact uncertainty is already diagonal: its eigenvectors are the
+        coordinate axes, sorted by variance without calling `eigh`. A shared
+        `(n, n)` covariance is decomposed once and broadcast over spatial axes.
+        With `Config.ignore_correlations` enabled, only the diagonal is used,
+        even when a full covariance is stored.
+
+        The sign of an eigenvector is arbitrary. Callers that assign meaning to
+        the two opposite directions must fix it themselves.
+
+        Raises:
+        - `AsymmetricCovarianceError`: if a full covariance is not symmetric
+          within the roundoff tolerance. Symmetry is checked at construction;
+          this also covers unchecked inputs.
+        - `IndefiniteCovarianceError`: if it has a substantially negative
+          eigenvalue. This full check is deferred to this method because an
+          eigendecomposition is too expensive for every covariance
+          construction.
+        - `NonFiniteCovarianceError`: if it contains non-finite values.
+        - `ValueError`: if the covariance shape does not match the data shape.
+
+        The full decomposition costs `O(n**3)` per matrix, so it is intended
+        for small matrices such as three-channel colors, not for every
+        spectral covariance by default.
+        """
+        source = self.compact() if Config.ignore_correlations else self
+        if source.is_covariance:
+            covariance = source.covariance_input()
+            # The unchecked constructor bypasses `from_covariance()`; validate
+            # here so LAPACK never receives a malformed or non-finite matrix.
+            _ = self._validate_covariance(covariance, source.data_shape, name)
+            return _eigh_covariance(covariance, source.data_shape, name)
+        variance = source.variance
+        n = source.spectral_size
+        # `kind='stable'` keeps equal variances in coordinate order, so a
+        # diagonal covariance has a reproducible basis.
+        order = np.argsort(-variance, axis=0, kind='stable')
+        eigenvalues = np.take_along_axis(variance, order, axis=0)
+        eigenvectors = np.eye(n, dtype=np.float64)[:, order]
+        return (
+            eigenvalues,
+            cast(npt.NDArray[np.floating], eigenvectors),
+        )
 
     def compact(self) -> Self:
         """

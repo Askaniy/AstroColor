@@ -8,12 +8,16 @@ import pytest
 
 import astrocolor as ac
 from astrocolor.errors import (
+    AsymmetricCovarianceError,
     InconsistentDimensionError,
+    IndefiniteCovarianceError,
     InvalidColorChannelsError,
     MissingDerivativeWarning,
     NegativeStandardDeviationError,
+    NonFiniteCovarianceError,
     NonFiniteScaleWarning,
     NonFiniteValuesWarning,
+    UncertaintyOverflowError,
 )
 
 from .color_oracles import srgb_decode_derivative, srgb_encode_derivative
@@ -1065,3 +1069,342 @@ class TestGetColor:
             color.to_color_system(ac.xyz_color_system).spectral_dist[1],
         )
         assert color.grayscale() == pytest.approx(expected)
+
+
+def rotation_z(angle: float) -> np.ndarray:
+    """ Returns a rotation matrix around the Z axis. """
+    cosine = cast(float, np.cos(angle))
+    sine = cast(float, np.sin(angle))
+    return np.array([
+        [cosine, -sine, 0.],
+        [sine, cosine, 0.],
+        [0., 0., 1.],
+    ])
+
+
+class TestColorErrorColors:
+    """ Six color endpoints at the principal axes of a color covariance. """
+
+    def test_diagonal_covariance_matches_channel_error_bars(self):
+        center = np.array([1., 2., 3.])
+        color = ac.ColorPoint(center, np.array([0.1, 0.2, 0.3]))
+        colors = color.error_colors()
+        assert colors is not None
+
+        expected = (
+            [1., 2., 3.3],
+            [1., 2., 2.7],
+            [1., 2.2, 3.],
+            [1., 1.8, 3.],
+            [1.1, 2., 3.],
+            [0.9, 2., 3.],
+        )
+        assert len(colors) == len(expected)
+        for color_error, values in zip(colors, expected, strict=True):
+            np.testing.assert_allclose(color_error.spectral_dist, values)
+
+    def test_rotated_covariance_reconstructs_the_matrix(self):
+        covariance = (
+            rotation_z(0.4)
+            @ np.diag([4., 1., 0.25])
+            @ rotation_z(0.4).T
+        )
+        color = ac.ColorPoint([1., 2., 3.], covariance)
+        assert color.uncertainty is not None
+        eigenvalues, eigenvectors = color.uncertainty.principal_axes()
+
+        np.testing.assert_allclose(eigenvalues, [4., 1., 0.25], rtol=1e-12)
+        assert eigenvectors.shape == (3, 3)
+        np.testing.assert_allclose(eigenvectors.T @ eigenvectors, np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(
+            eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T,
+            covariance,
+            atol=1e-12,
+        )
+
+    def test_endpoints_lie_on_the_one_sigma_ellipsoid(self):
+        covariance = (
+            rotation_z(-0.7)
+            @ np.diag([0.16, 0.04, 0.01])
+            @ rotation_z(-0.7).T
+        )
+        center = np.array([1., 2., 3.])
+        color = ac.ColorPoint(center, covariance)
+        colors = color.error_colors()
+        assert colors is not None
+
+        inverse = np.linalg.inv(covariance)
+        for color_error in colors:
+            delta = color_error.spectral_dist - center
+            np.testing.assert_allclose(delta @ inverse @ delta, 1., atol=1e-10)
+
+    def test_compact_and_full_diagonal_covariances_agree(self):
+        center = np.array([1., 2., 3.])
+        std = np.array([0.1, 0.2, 0.3])
+        compact = ac.ColorPoint(center, std)
+        full = ac.ColorPoint(center, np.diag(std**2))
+
+        compact_colors = compact.error_colors()
+        full_colors = full.error_colors()
+        assert compact_colors is not None
+        assert full_colors is not None
+        assert len(compact_colors) == len(full_colors) == 6
+        for left in compact_colors:
+            matches = sum(
+                np.allclose(left.spectral_dist, right.spectral_dist)
+                for right in full_colors
+            )
+            assert matches == 1
+
+    def test_point_line_and_image_keep_class_and_shape(self):
+        point = ac.ColorPoint([1., 2., 3.], np.eye(3) * 0.01)
+        line_covariance = np.repeat(
+            np.eye(3)[:, :, np.newaxis] * 0.01, 4, axis=2
+        )
+        line = ac.ColorLine(np.ones((3, 4)), line_covariance)
+        image_covariance = np.repeat(
+            np.repeat(
+                np.eye(3)[:, :, np.newaxis, np.newaxis] * 0.01, 2, axis=2
+            ),
+            3,
+            axis=3,
+        )
+        image = ac.ColorImage(np.ones((3, 2, 3)), image_covariance)
+
+        for obj, expected_type, shape in (
+            (point, ac.ColorPoint, (3,)),
+            (line, ac.ColorLine, (3, 4)),
+            (image, ac.ColorImage, (3, 2, 3)),
+        ):
+            colors = obj.error_colors()
+            assert colors is not None
+            assert len(colors) == 6
+            for color_error in colors:
+                assert type(color_error) is expected_type
+                assert color_error.spectral_dist.shape == shape
+
+    def test_shared_covariance_image_returns_six_images(self):
+        covariance = np.array([
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.16],
+        ])
+        image = ac.ColorImage(np.ones((3, 2, 3)), covariance)
+        colors = image.error_colors()
+        assert colors is not None
+
+        for color_error in colors:
+            assert isinstance(color_error, ac.ColorImage)
+            assert color_error.spectral_dist.shape == (3, 2, 3)
+            np.testing.assert_allclose(
+                color_error.spectral_dist,
+                np.broadcast_to(
+                    color_error.spectral_dist[:, :1, :1],
+                    color_error.spectral_dist.shape,
+                ),
+            )
+
+        luminance = cast(
+            npt.NDArray[np.floating], image.color_system.matrix[1]
+        )
+        for plus, minus in zip(colors[::2], colors[1::2], strict=True):
+            plus_y = np.tensordot(luminance, plus.spectral_dist, axes=(0, 0))
+            minus_y = np.tensordot(luminance, minus.spectral_dist, axes=(0, 0))
+            assert np.all(plus_y >= minus_y - 1e-12)
+
+    def test_batched_covariance_endpoints_are_per_pixel(self):
+        covariances = np.empty((3, 3, 2, 2))
+        parameters = (
+            (0.1, 4., 1., 0.25),
+            (0.5, 2., 0.5, 0.1),
+            (-0.8, 1., 0.6, 0.2),
+            (1.2, 3., 0.7, 0.05),
+        )
+        for index, (angle, first, second, third) in enumerate(parameters):
+            x, y = divmod(index, 2)
+            rotation = rotation_z(angle)
+            covariances[:, :, x, y] = (
+                rotation @ np.diag([first, second, third]) @ rotation.T
+            )
+
+        image = ac.ColorImage(np.ones((3, 2, 2)), covariances)
+        colors = image.error_colors()
+        assert colors is not None
+
+        for x in range(2):
+            for y in range(2):
+                inverse = np.linalg.inv(covariances[:, :, x, y])
+                for color_error in colors:
+                    delta = color_error.spectral_dist[:, x, y] - 1.
+                    np.testing.assert_allclose(delta @ inverse @ delta, 1., atol=1e-10)
+
+    def test_no_uncertainty_returns_none(self):
+        assert ac.ColorPoint([1., 2., 3.]).error_colors() is None
+
+    def test_sigma_scales_and_validates(self):
+        center = np.array([1., 2., 3.])
+        color = ac.ColorPoint(center, np.array([0.1, 0.2, 0.3]))
+        base = color.error_colors()
+        doubled = color.error_colors(sigma=2.)
+        zero = color.error_colors(sigma=0.)
+        assert base is not None and doubled is not None and zero is not None
+
+        for base_color, doubled_color in zip(base, doubled, strict=True):
+            np.testing.assert_allclose(
+                doubled_color.spectral_dist - center,
+                2. * (base_color.spectral_dist - center),
+            )
+        for zero_color in zero:
+            np.testing.assert_allclose(zero_color.spectral_dist, center)
+
+        for invalid in (-1., np.nan, np.inf):
+            with pytest.raises(ValueError, match='finite non-negative'):
+                _ = color.error_colors(sigma=invalid)
+
+    def test_returned_colors_have_no_uncertainty(self):
+        color = ac.ColorPoint([1., 2., 3.], np.eye(3) * 0.01, name='center')
+        colors = color.error_colors()
+        assert colors is not None
+
+        for color_error in colors:
+            assert color_error.uncertainty is None
+            assert color_error.color_system is color.color_system
+            assert color_error.name is not None
+            assert 'sigma' in str(color_error.name)
+
+    def test_plus_sigma_is_the_brighter_endpoint(self):
+        covariance = (
+            rotation_z(-0.6)
+            @ np.diag([4., 1., 0.25])
+            @ rotation_z(-0.6).T
+        )
+        color = ac.ColorPoint([1., 2., 3.], covariance)
+        colors = color.error_colors()
+        assert colors is not None
+
+        for plus, minus in (
+            (colors[0], colors[1]),
+            (colors[2], colors[3]),
+            (colors[4], colors[5]),
+        ):
+            assert plus.spectral_dist[1] >= minus.spectral_dist[1] - 1e-12
+
+    def test_negative_linear_values_are_preserved(self):
+        color = ac.ColorPoint([0.1, 0., 0.], np.diag([1., 0., 0.]))
+        colors = color.error_colors()
+        assert colors is not None
+
+        np.testing.assert_allclose(colors[0].spectral_dist, [1.1, 0., 0.])
+        np.testing.assert_allclose(colors[1].spectral_dist, [-0.9, 0., 0.])
+        assert colors[1].spectral_dist[0] < 0
+
+    def test_color_system_conversion_keeps_the_physical_endpoints(self):
+        rgb = ac.ColorSystem('sRGB', 'Illuminant E')
+        covariance = np.array([
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.16],
+        ])
+        center = np.array([1., 2., 3.])
+        rgb_color = ac.ColorPoint(center, covariance, color_system=rgb)
+        rgb_colors = rgb_color.error_colors()
+        assert rgb_colors is not None
+
+        xyz_color = rgb_color.to_color_system(ac.xyz_color_system)
+        mapped = [color.to_color_system(ac.xyz_color_system) for color in rgb_colors]
+        recomputed = xyz_color.error_colors()
+        assert recomputed is not None
+
+        matrix = np.asarray(rgb.matrix, dtype=np.float64)
+        assert matrix.shape == (3, 3)
+        for source, target in zip(rgb_colors, mapped, strict=True):
+            np.testing.assert_allclose(
+                target.spectral_dist, matrix @ source.spectral_dist, atol=1e-12
+            )
+
+        assert xyz_color.uncertainty is not None
+        xyz_covariance = xyz_color.uncertainty.covariance_matrix
+        inverse = np.linalg.inv(xyz_covariance)
+        for color_error in (*mapped, *recomputed):
+            delta = color_error.spectral_dist - xyz_color.spectral_dist
+            np.testing.assert_allclose(delta @ inverse @ delta, 1., atol=1e-10)
+
+        # Recomputing in XYZ uses the XYZ metric, so the six points generally
+        # differ from the merely converted RGB endpoints.
+        assert not np.allclose(mapped[0].spectral_dist, recomputed[0].spectral_dist)
+
+    def test_ignore_correlations_reduces_to_channel_errors(self):
+        center = np.array([1., 2., 3.])
+        covariance = np.array([
+            [0.09, 0.05, 0.01],
+            [0.05, 0.04, 0.02],
+            [0.01, 0.02, 0.01],
+        ])
+        with ac.Config.override(ignore_correlations=True):
+            color = ac.ColorPoint(center, covariance)
+            colors = color.error_colors()
+        assert colors is not None
+
+        np.testing.assert_allclose(colors[0].spectral_dist, [1.3, 2., 3.])
+        np.testing.assert_allclose(colors[1].spectral_dist, [0.7, 2., 3.])
+        np.testing.assert_allclose(colors[2].spectral_dist, [1., 2.2, 3.])
+        np.testing.assert_allclose(colors[3].spectral_dist, [1., 1.8, 3.])
+        np.testing.assert_allclose(colors[4].spectral_dist, [1., 2., 3.1])
+        np.testing.assert_allclose(colors[5].spectral_dist, [1., 2., 2.9])
+
+    def test_endpoint_overflow_is_reported(self):
+        color = ac.ColorPoint([1.7e308, 0., 0.], np.eye(3) * 1e308)
+        with pytest.raises(UncertaintyOverflowError, match='non-finite'):
+            _ = color.error_colors(sigma=1e154)
+
+    def test_asymmetric_covariance_is_rejected(self):
+        covariance = np.array([
+            [1., 0.5, 0.],
+            [0., 0.5, 0.],
+            [0., 0., 1.],
+        ])
+        with pytest.raises(AsymmetricCovarianceError, match='not symmetric'):
+            _ = ac.ColorPoint([1., 2., 3.], covariance, name='asymmetric')
+
+    def test_indefinite_covariance_is_rejected_lazily(self):
+        covariance = np.array([
+            [1., 2., 0.],
+            [2., 1., 0.],
+            [0., 0., 1.],
+        ])
+        color = ac.ColorPoint([1., 2., 3.], covariance, name='indefinite')
+        with pytest.raises(IndefiniteCovarianceError, match='positive semidefinite'):
+            _ = color.error_colors()
+
+    def test_non_finite_covariance_is_rejected(self):
+        covariance = np.eye(3)
+        covariance[0, 0] = np.nan
+        with pytest.raises(NonFiniteCovarianceError, match='non-finite'):
+            _ = ac.ColorPoint([1., 2., 3.], covariance, name='non-finite')
+
+        uncertainty = ac.Uncertainty.from_covariance_unchecked(covariance, (3,))
+        with pytest.raises(NonFiniteCovarianceError, match='non-finite'):
+            _ = uncertainty.principal_axes()
+
+    def test_roundoff_negative_eigenvalue_is_clamped(self):
+        covariance = (
+            rotation_z(0.2)
+            @ np.diag([1., 1., -1e-12])
+            @ rotation_z(0.2).T
+        )
+        color = ac.ColorPoint([1., 2., 3.], covariance)
+        colors = color.error_colors()
+        assert colors is not None
+        assert all(np.all(np.isfinite(c.spectral_dist)) for c in colors)
+
+    def test_roundoff_asymmetry_is_tolerated(self):
+        covariance = np.array([
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.16],
+        ])
+        covariance[0, 1] += 1e-12
+        color = ac.ColorPoint([1., 2., 3.], covariance)
+        colors = color.error_colors()
+        assert colors is not None
+        assert all(np.all(np.isfinite(c.spectral_dist)) for c in colors)

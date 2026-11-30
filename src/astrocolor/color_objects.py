@@ -378,6 +378,97 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
             arr = settings.color_system.encode(arr)
         return arr, uncertainty
 
+    def error_colors(self, sigma: float = 1.0) -> tuple[Self, ...] | None:
+        """
+        Returns six colors at the principal-axis endpoints of the covariance
+        ellipsoid.
+
+        The covariance `C` is decomposed as `C = V diag(lambda) V.T`. The
+        returned colors are `center +/- sigma * sqrt(lambda_i) * v_i` for
+        `i = 1, 2, 3`, in the order `+sigma1, -sigma1, +sigma2, -sigma2,
+        +sigma3, -sigma3`, with `lambda_1 >= lambda_2 >= lambda_3`. This is
+        the three-dimensional analogue of per-channel error bars: for a
+        diagonal covariance the axes are the channels, and the six colors are
+        the usual `center +/- standard_deviation`.
+
+        The axes are computed in `self.color_system`, the metric in which the
+        covariance is stored. To obtain the axes of another color system,
+        convert the color first with `to_color_system()`; that propagates the
+        covariance and recomputes the axes in the new metric. Converting the
+        six returned colors instead preserves the same physical endpoints but
+        does not rotate them to the new system's principal axes.
+
+        `+sigma` is the endpoint with the larger CIE Y luminance. If the two
+        endpoints have equal luminance, their order is arbitrary.
+
+        The returned colors are linear, are not gamut-clipped and carry no
+        uncertainty: they are geometric summaries, not new measurements.
+        Negative channels are possible and mean that the endpoint lies outside
+        the gamut; `to_color_system()` and `to_html()` may then desaturate or
+        clip the values. `sigma` scales the ellipsoid: `sigma=1` is one
+        standard deviation along each principal axis, not a three-dimensional
+        confidence level. When eigenvalues are repeated, the axes within the
+        eigenspace are not unique, so the six colors are not unique either,
+        although they always describe the same covariance.
+
+        Returns `None` when the object has no uncertainty. For display, use a
+        common `DisplaySettings` with `maximize_brightness=False` (for example
+        `LINEAR_SETTINGS`); the default per-color normalization would hide the
+        relative size of the error.
+
+        Raises `ValueError` if `sigma` is negative or not finite, and
+        `UncertaintyOverflowError` if an endpoint overflows.
+        """
+        if self.uncertainty is None:
+            return None
+        sigma_value = float(sigma)
+        if not np.isfinite(sigma_value) or sigma_value < 0:
+            raise ValueError('sigma must be a finite non-negative number.')
+        eigenvalues, eigenvectors = self.uncertainty.principal_axes(name=self.name)
+        # `semi_axes[:, i]` is sqrt(lambda_i) * v_i; the new axis broadcasts
+        # the standard deviation over the component axis of the eigenvectors.
+        semi_axes = np.sqrt(eigenvalues)[np.newaxis, :] * eigenvectors
+        # Row 1 of the linear RGB -> XYZ matrix contains the CIE Y weights,
+        # i.e. the luminance of each stored channel.
+        luminance_weights = cast(npt.NDArray[np.floating], self.color_system.matrix[1])
+        output: list[Self] = []
+        for index in range(3):
+            # A large but finite sigma can overflow the endpoint. Suppress the
+            # NumPy warning and report the overflow as a library error instead.
+            with np.errstate(over='ignore', invalid='ignore'):
+                offset = sigma_value * semi_axes[:, index]
+                positive = self.spectral_dist + offset
+                negative = self.spectral_dist - offset
+                positive_luminance = np.tensordot(
+                    luminance_weights, positive, axes=(0, 0)
+                )
+                negative_luminance = np.tensordot(
+                    luminance_weights, negative, axes=(0, 0)
+                )
+                positive_is_brighter = np.asarray(
+                    positive_luminance >= negative_luminance
+                )
+                plus = cast(
+                    npt.NDArray[np.floating],
+                    np.where(positive_is_brighter, positive, negative),
+                )
+                minus = cast(
+                    npt.NDArray[np.floating],
+                    np.where(positive_is_brighter, negative, positive),
+                )
+                for values, label in ((plus, '+'), (minus, '-')):
+                    color = copy(self)
+                    color.spectral_dist = values
+                    color.uncertainty = None
+                    if self.name is not None:
+                        color.name = f'{self.name} {label}sigma{index + 1}'
+                    if not np.all(np.isfinite(color.spectral_dist)):
+                        raise UncertaintyOverflowError(
+                            'Error color calculation produced non-finite values; the values are too large.'
+                        )
+                    output.append(color)
+        return tuple(output)
+
     def grayscale(self) -> npt.NDArray[np.floating] | float:
         """ Converts color to linear grayscale using CIE 1931 luminance (Y in XYZ color space) """
         sd = self.to_color_system(xyz_color_system).spectral_dist

@@ -796,7 +796,8 @@ class TestCovariance:
     def test_unsorted_covariance_is_reordered_on_both_axes(self):
         nm0 = np.arange(400, 431, 5)
         order = np.array([3, 1, 5, 0, 6, 2, 4])
-        cov = np.arange(49.).reshape(7, 7) + np.eye(7)
+        cov = np.arange(49.).reshape(7, 7)
+        cov = cov @ cov.T + np.eye(7)
         with pytest.warns(SpectralAxisWarning, match='not strictly increasing'):
             obj = ac.Spectrum(nm0[order], np.arange(1., 8.), cov)
         assert isinstance(obj.covariance_matrix, np.ndarray)
