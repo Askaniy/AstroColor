@@ -18,7 +18,11 @@ from scipy.optimize import (
 
 from .auxiliary import COVARIANCE_RTOL, smoothness_matrix
 from .config import Config
-from .errors import UnsupportedDimensionError, uncertainty_loss_warning
+from .errors import (
+    UnsupportedDimensionError,
+    cube_uncertainty_ignored_warning,
+    uncertainty_loss_warning,
+)
 from .filter_objects import FilterSet
 from .measurements import get_spectrometry
 from .photospectral_objects import PhotospectralObject
@@ -162,7 +166,10 @@ def reconstruct_from_photometry(
     least two filters. Sets and cubes drop the uncertainty with an
     `UncertaintyLossWarning` because a full per-pixel reconstructed covariance
     would require `O(n² · pixels)` memory; a single-filter 1D reconstruction
-    cannot constrain the spectral shape and also drops it.
+    cannot constrain the spectral shape and also drops it. If a cube already
+    carries uncertainty but `Config.ignore_uncertainty_for_cubes` is `True`
+    when reconstruction runs, the uncertainty is dropped with a
+    `CubeUncertaintyIgnoredWarning` instead.
     """
     br0 = photospectral_obj.spectral_dist
     filter_set = get_spectrometry(
@@ -173,6 +180,8 @@ def reconstruct_from_photometry(
     nm1 = filter_set.wavelength_nm
     if Config.ignore_uncertainty_for_cubes and photospectral_obj.ndim == 3:
         cov0 = None
+        if photospectral_obj.uncertainty is not None:
+            cube_uncertainty_ignored_warning(photospectral_obj.name)
     else:
         cov0 = photospectral_obj.uncertainty
     cov1: Uncertainty | None = None

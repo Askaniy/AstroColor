@@ -2,8 +2,13 @@
 Global settings for paths, network access, SVO endpoints and uncertainty handling.
 
 `Config` controls filter lookup locations, SVO FPS downloads, catalog refresh
-frequency, cube batching and whether cube uncertainties are processed. Use
-`Config.override()` for temporary changes.
+frequency, cube batching and whether cube uncertainties are processed.
+
+The settings are process-wide class attributes, not a per-object snapshot: each
+operation reads the current value when it runs. Changing a flag therefore also
+changes what happens to objects that already exist. Use `Config.override()` for
+temporary changes; it restores every touched setting even when the block raises
+or a later change in the same call is rejected.
 """
 
 import os
@@ -15,7 +20,15 @@ from typing import cast
 
 
 class Config:
-    """ Centralized global settings for the AstroColor library. """
+    """
+    Centralized process-wide settings for the AstroColor library.
+
+    The attributes below are global mutable state: they are read dynamically by
+    new operations, including operations on objects created before the change.
+    They are not copied into an object at construction time. Prefer
+    `Config.override()` over direct assignment in any code that needs a
+    temporary value.
+    """
 
     # Processing spectral cubes to generate images requires a significant amount of RAM.
     # If the pixel limit is exceeded, the image will be split into batches and then reassembled.
@@ -25,10 +38,13 @@ class Config:
 
     # Performance is prioritized for image processing through (photo)spectral cubes,
     # and uncertainty processing is disabled by default.
+    # Global and read dynamically. When True, a user-provided cube uncertainty is
+    # discarded with a `CubeUncertaintyIgnoredWarning`; see the class docstring.
     ignore_uncertainty_for_cubes: bool = True
 
     # Fetch filters from Spanish Virtual Observatory Filter Profile Service (SVO FPS)
     # https://svo2.cab.inta-csic.es/svo/theory/fps3/fps.php
+    # Global and read on every filter lookup; affects existing objects too.
     allow_internet_access: bool = True
 
     # SVO FPS endpoints. They are configurable for mirrors and tests.
@@ -167,6 +183,11 @@ class Config:
         with Config.override(allow_internet_access=False):
             ...
         ```
+
+        The override is global and affects operations on existing objects as
+        well. All touched settings are restored in reverse order when the block
+        exits, including when it raises or when a later setting in the same call
+        is rejected during setup.
 
         Args:
         - `**values`: setting names and their temporary values.

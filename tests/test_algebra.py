@@ -816,12 +816,12 @@ class TestCovariance:
         assert output.standard_deviation is not None
         np.testing.assert_allclose(output.standard_deviation[1:-1], np.ones((output.spectral_size - 2, 2)) * 0.1)
 
-    def test_cube_covariance_is_extrapolated_along_spatial_axes(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(Config, 'ignore_uncertainty_for_cubes', False)
+    def test_cube_covariance_is_extrapolated_along_spatial_axes(self):
         nm = np.arange(500, 601, 5)
         std = np.ones((nm.size, 2, 2)) * 0.1
-        obj = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)), std)
-        output = obj.determine_at_trusted_wavelengths(np.arange(490, 611, 5))
+        with Config.override(ignore_uncertainty_for_cubes=False):
+            obj = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)), std)
+            output = obj.determine_at_trusted_wavelengths(np.arange(490, 611, 5))
         assert output.covariance_matrix is not None
         assert output.covariance_matrix.shape == (output.spectral_size, output.spectral_size, 2, 2)
         assert output.standard_deviation is not None
@@ -1149,14 +1149,14 @@ class TestCovarianceHandling:
         assert result.covariance_matrix.shape == (nm.size, nm.size, 2)
         np.testing.assert_allclose(np.diag(result.covariance_matrix[:, :, 0]), std**2)
 
-    def test_mixed_dimensional_addition_broadcasts_into_cube(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(Config, 'ignore_uncertainty_for_cubes', False)
+    def test_mixed_dimensional_addition_broadcasts_into_cube(self):
         nm = np.arange(500, 601, 5)
         std = np.ones((nm.size, 2)) * 0.1
         spectral_cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)))
         spectral_set = ac.SpectralSet(nm, np.ones((nm.size, 2)), std)
 
-        result = spectral_cube + spectral_set
+        with Config.override(ignore_uncertainty_for_cubes=False):
+            result = spectral_cube + spectral_set
 
         assert result.covariance_matrix is not None
         assert result.covariance_matrix.shape == (nm.size, nm.size, 2, 2)
@@ -1208,14 +1208,15 @@ class TestCovarianceHandling:
         assert obj.standard_deviation is not None
         np.testing.assert_allclose(obj.standard_deviation, expected)
 
-    def test_color_image_batch_preserves_covariance(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(Config, 'ignore_uncertainty_for_cubes', False)
-        monkeypatch.setattr(Config, 'pixel_upper_limit', 2)
+    def test_color_image_batch_preserves_covariance(self):
         nm = np.arange(400, 701, 5)
         std = np.ones((nm.size, 2, 2)) * 0.1
-        cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)), std)
-
-        image = ac.ColorImage.from_spectral_data(cube)
+        with Config.override(
+            ignore_uncertainty_for_cubes=False,
+            pixel_upper_limit=2,
+        ):
+            cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)), std)
+            image = ac.ColorImage.from_spectral_data(cube)
 
         assert image.covariance_matrix is not None
         assert image.covariance_matrix.shape == (3, 3, 2, 2)

@@ -198,6 +198,17 @@ def uncertainty_loss_warning(operation: str, name: object = None) -> None:
     msg = f'The uncertainty is not propagated through {operation}; the result has incomplete or no uncertainty'
     _warn(msg + _name_suffix(name) + '.', UncertaintyLossWarning)
 
+class CubeUncertaintyIgnoredWarning(UncertaintyLossWarning):
+    """ A user-provided cube uncertainty was discarded because of `Config`. """
+
+def cube_uncertainty_ignored_warning(name: object = None) -> None:
+    msg = (
+        'The uncertainty of a cube is discarded because '
+        'Config.ignore_uncertainty_for_cubes is True; '
+        'use Config.override(ignore_uncertainty_for_cubes=False) to keep it'
+    )
+    _warn(msg + _name_suffix(name) + '.', CubeUncertaintyIgnoredWarning)
+
 class SpatialAxisWarning(UserWarning):
     """ The spatial (brightness) axis is empty or degenerate. """
 

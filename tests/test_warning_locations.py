@@ -23,6 +23,7 @@ import pytest
 import astrocolor as ac
 from astrocolor import errors
 from astrocolor.errors import (
+    CubeUncertaintyIgnoredWarning,
     ErasingCorrelationsWarning,
     LowOverlapWarning,
     MissingDerivativeWarning,
@@ -101,6 +102,11 @@ _WARNING_CALLS: tuple[tuple[str, Callable[[], None], type[Warning]], ...] = (
         'uncertainty_loss_warning',
         partial(errors.uncertainty_loss_warning, 'median', 'demo'),
         UncertaintyLossWarning,
+    ),
+    (
+        'cube_uncertainty_ignored_warning',
+        partial(errors.cube_uncertainty_ignored_warning, 'demo'),
+        CubeUncertaintyIgnoredWarning,
     ),
     (
         'empty_spatial_axis_warning',
@@ -248,6 +254,18 @@ class TestPublicWarningLocations:
             line = _next_line()
             _ = ac.FilterSet([500., 400., 600.], [[1.], [1.], [1.]])
         _assert_single_warning_at(caught, line, SpectralAxisWarning)
+
+    def test_cube_uncertainty_ignored_by_config(self) -> None:
+        nm = np.arange(500, 521, 5)
+        values = np.ones((nm.size, 2, 2))
+        with (
+            ac.Config.override(ignore_uncertainty_for_cubes=True),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter('always')
+            line = _next_line()
+            _ = ac.SpectralCube(nm, values, np.ones_like(values))
+        _assert_single_warning_at(caught, line, CubeUncertaintyIgnoredWarning)
 
     def test_spectral_operation_without_intersection(self) -> None:
         with warnings.catch_warnings(record=True) as caught:

@@ -33,6 +33,13 @@ def catalog_env(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
             filter_catalog._clear_catalog_cache()  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.fixture
+def online_catalog(catalog_env: tuple[Path, Path]) -> Iterator[tuple[Path, Path]]:
+    """ Isolated catalog with network access enabled for the test body. """
+    with Config.override(allow_internet_access=True):
+        yield catalog_env
+
+
 def _write_profile(
     folder: Path,
     facility: str,
@@ -144,11 +151,10 @@ def test_unknown_names_return_empty_lists(catalog_env: tuple[Path, Path]) -> Non
 
 
 def test_server_xml_catalog_is_fetched_once_and_cached(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    cached, _custom = online_catalog
 
     last_update = MagicMock(return_value='2026-10-19')
     browse = MagicMock(return_value={'Remote'})
@@ -188,11 +194,10 @@ def test_server_xml_catalog_is_fetched_once_and_cached(
 
 
 def test_cached_server_catalog_works_offline(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    cached, _custom = online_catalog
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', MagicMock(return_value='2026-10-19'))
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value={'Remote'}))
     monkeypatch.setattr(
@@ -207,18 +212,18 @@ def test_cached_server_catalog_works_offline(
 
     # Reload the cache in a fresh in-memory catalog and disable the network.
     filter_catalog._clear_catalog_cache()  # pyright: ignore[reportPrivateUsage]
-    Config.allow_internet_access = False
-    network = MagicMock(side_effect=AssertionError('network must not be used'))
-    monkeypatch.setattr(filter_catalog, '_fetch_last_update', network)
-    monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', network)
-    monkeypatch.setattr(filter_catalog, '_fetch_server_facility_filters', network)
-    monkeypatch.setattr(filter_catalog, '_fetch_server_facility_instruments_html', network)
-    monkeypatch.setattr(filter_catalog, '_fetch_server_instrument_filters_html', network)
+    with Config.override(allow_internet_access=False):
+        network = MagicMock(side_effect=AssertionError('network must not be used'))
+        monkeypatch.setattr(filter_catalog, '_fetch_last_update', network)
+        monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', network)
+        monkeypatch.setattr(filter_catalog, '_fetch_server_facility_filters', network)
+        monkeypatch.setattr(filter_catalog, '_fetch_server_facility_instruments_html', network)
+        monkeypatch.setattr(filter_catalog, '_fetch_server_instrument_filters_html', network)
 
-    assert 'Remote' in ac.get_facilities()
-    assert ac.get_instruments('Remote') == ['Cam']
-    assert ac.get_bands('Remote', 'Cam') == ['R', 'V']
-    assert network.call_count == 0
+        assert 'Remote' in ac.get_facilities()
+        assert ac.get_instruments('Remote') == ['Cam']
+        assert ac.get_bands('Remote', 'Cam') == ['R', 'V']
+        assert network.call_count == 0
 
 
 def test_endpoint_change_does_not_reuse_server_cache(
@@ -248,11 +253,10 @@ def test_endpoint_change_does_not_reuse_server_cache(
 
 
 def test_new_last_update_invalidates_server_catalog(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    cached, _custom = online_catalog
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', MagicMock(return_value='2026-01-01'))
     browse = MagicMock(return_value={'OldRemote'})
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', browse)
@@ -284,12 +288,11 @@ def test_new_last_update_invalidates_server_catalog(
 
 
 def test_server_facility_filters_are_parsed_without_instrument_column(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ SVO sometimes leaves the Instrument column empty; filter IDs still carry it. """
-    _cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    _cached, _custom = online_catalog
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', MagicMock(return_value='2026-10-19'))
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value={'NOAO'}))
     monkeypatch.setattr(
@@ -325,11 +328,10 @@ def test_foreign_facility_ids_are_ignored(
 
 
 def test_server_html_fallback_for_facilities_without_votable_rows(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    _cached, _custom = online_catalog
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', MagicMock(return_value='2026-10-19'))
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value={'BrowseOnly'}))
     monkeypatch.setattr(filter_catalog, '_fetch_server_facility_filters', MagicMock(return_value=[]))
@@ -351,11 +353,10 @@ def test_server_html_fallback_for_facilities_without_votable_rows(
 
 
 def test_browse_index_failure_returns_local_facilities(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    _cached, _custom = online_catalog
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', MagicMock(return_value='2026-10-19'))
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value=None))
     facility_filters = MagicMock(side_effect=AssertionError('VOTable fallback must not be used'))
@@ -398,11 +399,10 @@ def test_catalog_uses_configured_svo_urls(
 
 
 def test_catalog_ttl_is_configurable(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    _cached, _custom = online_catalog
     last_update = MagicMock(return_value='2026-10-19')
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', last_update)
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value={'Remote'}))
@@ -417,11 +417,10 @@ def test_catalog_ttl_is_configurable(
 
 
 def test_update_date_is_checked_at_most_once_per_day(
-    catalog_env: tuple[Path, Path],
+    online_catalog: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _cached, _custom = catalog_env
-    Config.allow_internet_access = True
+    _cached, _custom = online_catalog
     last_update = MagicMock(return_value='2026-10-19')
     monkeypatch.setattr(filter_catalog, '_fetch_last_update', last_update)
     monkeypatch.setattr(filter_catalog, '_fetch_browse_facilities', MagicMock(return_value={'Remote'}))

@@ -79,10 +79,9 @@ def _isolate_filters(tmp_filters_folder: Path):
       remain None so config-level unit tests can verify getter/setter logic).
     - Restores original Config state after all tests complete.
 
-    This fixture is session-scoped (runs once per test run) because:
-    1. Creating temp folders repeatedly is unnecessary overhead.
-    2. Tests that modify Config._cached_filters_path / _custom_filters_path expect the
-       same folder to exist across multiple test classes in a single pytest invocation.
+    This fixture is session-scoped (runs once per test run) because creating
+    temp folders repeatedly is unnecessary overhead. Tests that need a different
+    folder use `Config.override()`, which restores the session values.
     """
     _ = tmp_filters_folder.mkdir(exist_ok=True)
     with Config.override(

@@ -8,6 +8,7 @@ import pytest
 import astrocolor as ac
 from astrocolor.errors import (
     AsymmetricCovarianceError,
+    CubeUncertaintyIgnoredWarning,
     InconsistentDerivativeShapeError,
     NegativeStandardDeviationError,
     NegativeVarianceError,
@@ -139,13 +140,53 @@ def test_photospectral_standard_deviation_is_compact(ubv_filterset: ac.FilterSet
     assert not result.uncertainty.is_covariance
 
 
-def test_cube_uncertainty_is_ignored_by_default(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_uncertainty_for_cubes', True)
+def test_cube_uncertainty_is_ignored_with_warning_by_default():
     nm = np.arange(500, 521, 5)
-    cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)), np.ones((nm.size, 2, 2)))
+    values = np.ones((nm.size, 2, 2))
+    with (
+        ac.Config.override(ignore_uncertainty_for_cubes=True),
+        pytest.warns(CubeUncertaintyIgnoredWarning, match='ignore_uncertainty_for_cubes'),
+    ):
+        cube = ac.SpectralCube(nm, values, np.ones_like(values))
 
     assert cube.uncertainty is None
     assert cube.covariance_matrix is None
+
+
+def test_cube_without_uncertainty_does_not_warn_when_ignored():
+    nm = np.arange(500, 521, 5)
+    with (
+        ac.Config.override(ignore_uncertainty_for_cubes=True),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter('error', CubeUncertaintyIgnoredWarning)
+        cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 2)))
+
+    assert cube.uncertainty is None
+
+
+def test_photospectral_cube_uncertainty_is_ignored_with_warning(
+    ubv_filterset: ac.FilterSet,
+):
+    values = np.ones((3, 2, 2))
+    with (
+        ac.Config.override(ignore_uncertainty_for_cubes=True),
+        pytest.warns(CubeUncertaintyIgnoredWarning, match='ignore_uncertainty_for_cubes'),
+    ):
+        cube = ac.PhotospectralCube(ubv_filterset, values, np.ones_like(values))
+
+    assert cube.uncertainty is None
+
+
+def test_monochromatic_cube_uncertainty_is_ignored_with_warning():
+    intensity = np.ones((2, 2))
+    with (
+        ac.Config.override(ignore_uncertainty_for_cubes=True),
+        pytest.warns(CubeUncertaintyIgnoredWarning, match='ignore_uncertainty_for_cubes'),
+    ):
+        line = ac.SpectralCube.monochromatic(555, intensity, np.ones_like(intensity))
+
+    assert line.uncertainty is None
 
 
 def test_cube_uncertainty_respects_config_override():
@@ -157,14 +198,17 @@ def test_cube_uncertainty_respects_config_override():
     original = ac.Config.ignore_uncertainty_for_cubes
 
     with ac.Config.override(ignore_uncertainty_for_cubes=False):
-        cube = ac.SpectralCube(nm, values, std)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', CubeUncertaintyIgnoredWarning)
+            cube = ac.SpectralCube(nm, values, std)
         assert ac.Config.ignore_uncertainty_for_cubes is False
         assert cube.uncertainty is not None
         assert not cube.uncertainty.is_covariance
 
         with ac.Config.override(ignore_uncertainty_for_cubes=True):
             assert ac.Config.ignore_uncertainty_for_cubes is True
-            ignored = ac.SpectralCube(nm, values, std)
+            with pytest.warns(CubeUncertaintyIgnoredWarning):
+                ignored = ac.SpectralCube(nm, values, std)
             assert ignored.uncertainty is None
 
         assert ac.Config.ignore_uncertainty_for_cubes is False
@@ -616,13 +660,12 @@ class TestMeanSpectrumUncertainty:
         assert result_covariance is not None
         np.testing.assert_allclose(result_covariance, covariance / 4)
 
-    def test_mean_spectrum_averages_cube_variance(self, monkeypatch: pytest.MonkeyPatch):
-        monkeypatch.setattr(ac.Config, 'ignore_uncertainty_for_cubes', False)
+    def test_mean_spectrum_averages_cube_variance(self):
         nm = np.arange(500, 531, 5)
         std = np.full((nm.size, 2, 3), 0.1)
-        cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 3)), std)
-
-        result = cube.mean_spectrum()
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            cube = ac.SpectralCube(nm, np.ones((nm.size, 2, 3)), std)
+            result = cube.mean_spectrum()
 
         assert result.uncertainty is not None
         assert not result.uncertainty.is_covariance
@@ -693,15 +736,12 @@ class TestMedianSpectrumUncertainty:
         assert result_covariance is not None
         np.testing.assert_allclose(result_covariance, covariance)
 
-    def test_median_spectrum_preserves_single_pixel_cube_uncertainty(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setattr(ac.Config, 'ignore_uncertainty_for_cubes', False)
+    def test_median_spectrum_preserves_single_pixel_cube_uncertainty(self):
         nm = np.arange(500, 531, 5)
         std = np.full((nm.size, 1, 1), 0.1)
-        obj = ac.SpectralCube(nm, np.ones((nm.size, 1, 1)), std)
-
-        result = obj.median_spectrum()
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            obj = ac.SpectralCube(nm, np.ones((nm.size, 1, 1)), std)
+            result = obj.median_spectrum()
 
         assert result.uncertainty is not None
         result_std = result.standard_deviation
@@ -731,6 +771,28 @@ class TestSpectralOperationUncertaintyLoss:
             reconstructed = ac.get_spectrometry(
                 photometry, ubv_filterset.wavelength_nm, clip=True
             )
+
+        assert reconstructed.uncertainty is None
+
+    def test_reconstruction_warns_when_config_ignores_cube_uncertainty(
+        self, ubv_filterset: ac.FilterSet
+    ):
+        values = np.ones((3, 2, 2))
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            photometry = ac.PhotospectralCube(
+                ubv_filterset, values, np.full_like(values, 0.1)
+            )
+            assert photometry.uncertainty is not None
+            with (
+                ac.Config.override(ignore_uncertainty_for_cubes=True),
+                pytest.warns(
+                    CubeUncertaintyIgnoredWarning,
+                    match='ignore_uncertainty_for_cubes',
+                ),
+            ):
+                reconstructed = ac.get_spectrometry(
+                    photometry, ubv_filterset.wavelength_nm, clip=True
+                )
 
         assert reconstructed.uncertainty is None
 

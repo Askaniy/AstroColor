@@ -28,6 +28,7 @@ from .errors import (
     InconsistentAxesError,
     InconsistentDimensionError,
     UncertaintyLossWarning,
+    cube_uncertainty_ignored_warning,
     non_finite_values_warning,
     uncertainty_loss_warning,
 )
@@ -55,6 +56,14 @@ class PhotospectralObject(SpectralAxisObject):
     - `uncertainty` (Uncertainty): optional compact uncertainty (variance or covariance)
     - `covariance_matrix` (NDArray): optional full matrix, materialized on access
     - `name` (object): human-readable identifier
+
+    Global configuration:
+    `Config.ignore_uncertainty_for_cubes` is process-wide and is read when an
+    object is constructed and when an operation runs, not captured per object.
+    With the default `True`, uncertainty passed to a cube is discarded with a
+    `CubeUncertaintyIgnoredWarning`; use
+    `Config.override(ignore_uncertainty_for_cubes=False)` to keep it. Changing
+    the flag also affects later operations on objects that already exist.
     """
 
     def __init__(
@@ -85,8 +94,12 @@ class PhotospectralObject(SpectralAxisObject):
         self.filter_set: FilterSet = filter_set
         if (len_filters := len(self.filter_set)) != (len_values := len(self.spectral_dist)):
             raise InconsistentAxesError(len_filters, len_values, self.name)
-        # Uncertainty check
-        if Config.ignore_uncertainty_for_cubes and self.ndim == 3 or uncertainty is None:
+        # Uncertainty check. The global flag is applied here, so warn only when
+        # there is actually something to discard.
+        if uncertainty is None:
+            self.uncertainty = None
+        elif Config.ignore_uncertainty_for_cubes and self.ndim == 3:
+            cube_uncertainty_ignored_warning(name)
             self.uncertainty = None
         else:
             self.uncertainty = Uncertainty.from_input(
@@ -314,6 +327,11 @@ class PhotospectralCube(PhotospectralObject, Cube['PhotospectralSet']):
     - `width` (int): horizontal spatial axis length
     - `height` (int): vertical spatial axis length
     - `spatial_size` (int): number of pixels
+
+    With the default `Config.ignore_uncertainty_for_cubes=True`, uncertainty
+    passed to the constructor is discarded with a
+    `CubeUncertaintyIgnoredWarning`; use
+    `Config.override(ignore_uncertainty_for_cubes=False)` to keep it.
     """
 
     @override

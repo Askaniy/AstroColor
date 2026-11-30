@@ -44,6 +44,7 @@ from .errors import (
     InconsistentDimensionError,
     InconsistentUncertaintySizeError,
     UnsupportedDimensionError,
+    cube_uncertainty_ignored_warning,
     duplicate_wavelengths_warning,
     empty_spectral_intersection_operator_warning,
     empty_spectral_intersection_warning,
@@ -100,6 +101,14 @@ class SpectralObject(SpectralAxisObject):
     - `standard_deviation` (NDArray): optional array of standard deviations
     - `covariance_matrix` (NDArray): optional full matrix, materialized on access
     - `name` (object): human-readable identifier
+
+    Global configuration:
+    `Config.ignore_uncertainty_for_cubes` is process-wide and is read when an
+    object is constructed and when an operation runs, not captured per object.
+    With the default `True`, uncertainty passed to a cube is discarded with a
+    `CubeUncertaintyIgnoredWarning`; use
+    `Config.override(ignore_uncertainty_for_cubes=False)` to keep it. Changing
+    the flag also affects later operations on objects that already exist.
     """
 
     def __init__(
@@ -135,8 +144,12 @@ class SpectralObject(SpectralAxisObject):
         nm: npt.NDArray[np.integer | np.floating] = np.array(wavelength_nm) # numpy decides int or float
         if (len_nm := nm.size) != (len_values := len(sd)):
             raise InconsistentAxesError(len_nm, len_values, name)
-        # Uncertainty check
-        if Config.ignore_uncertainty_for_cubes and self.ndim == 3 or uncertainty is None:
+        # Uncertainty check. The global flag is applied here, so warn only when
+        # there is actually something to discard.
+        if uncertainty is None:
+            uncertainty_obj = None
+        elif Config.ignore_uncertainty_for_cubes and self.ndim == 3:
+            cube_uncertainty_ignored_warning(name)
             uncertainty_obj = None
         else:
             uncertainty_obj = Uncertainty.from_input(uncertainty, sd.shape, name)
@@ -306,10 +319,13 @@ class SpectralObject(SpectralAxisObject):
             non_finite_values_warning('intensity', name)
         # Uncertainty check
         std0 = None
-        if not (Config.ignore_uncertainty_for_cubes and cls.ndim == 3) and standard_deviation is not None:
-            std0 = np.array(standard_deviation, dtype=spectral_dist_dtype)
-            if std0.ndim > 0 and std0.shape != sd0.shape:
-                raise InconsistentUncertaintySizeError(std0.size, sd0.size, name)
+        if standard_deviation is not None:
+            if Config.ignore_uncertainty_for_cubes and cls.ndim == 3:
+                cube_uncertainty_ignored_warning(name)
+            else:
+                std0 = np.array(standard_deviation, dtype=spectral_dist_dtype)
+                if std0.ndim > 0 and std0.shape != sd0.shape:
+                    raise InconsistentUncertaintySizeError(std0.size, sd0.size, name)
         # Calculating position of the spectral line
         nm_point = wavelength / cls.nm_step
         nm_point_int = int(nm_point)
@@ -763,6 +779,11 @@ class SpectralCube(SpectralObject, Cube['SpectralSet']):
     - `width` (int): horizontal spatial axis length
     - `height` (int): vertical spatial axis length
     - `spatial_size` (int): number of pixels
+
+    With the default `Config.ignore_uncertainty_for_cubes=True`, uncertainty
+    passed to the constructor is discarded with a
+    `CubeUncertaintyIgnoredWarning`; use
+    `Config.override(ignore_uncertainty_for_cubes=False)` to keep it.
     """
 
     @override

@@ -169,28 +169,30 @@ class TestCustomFiltersFolder:
 
     def test_returns_none_when_unset(self):
         """ When no custom path is set, it should return None. """
-        # Reset directly to bypass the setter's guard (which silently ignores non-Path values)
-        Config._custom_filters_path = None  # pyright: ignore[reportPrivateUsage]
-        assert Config.get_custom_filters_folder() is None
+        with Config.override(custom_filters_folder=None):
+            assert Config.get_custom_filters_folder() is None
 
     def test_returns_path_from_path(self, tmp_filters_folder: Path):
         """ When a Path is set, it should return that path. """
-        Config.set_custom_filters_folder(tmp_filters_folder)
-        result = Config.get_custom_filters_folder()
-        assert isinstance(result, Path)
-        assert result == tmp_filters_folder
+        with Config.override(custom_filters_folder=tmp_filters_folder):
+            result = Config.get_custom_filters_folder()
+            assert isinstance(result, Path)
+            assert result == tmp_filters_folder
 
     def test_returns_path_from_str(self, tmp_filters_folder: Path):
         """ When a str is set, it should return the Path instance. """
-        Config.set_custom_filters_folder(str(tmp_filters_folder))
-        result = Config.get_custom_filters_folder()
-        assert isinstance(result, Path)
-        assert result == tmp_filters_folder
+        with Config.override(custom_filters_folder=str(tmp_filters_folder)):
+            result = Config.get_custom_filters_folder()
+            assert isinstance(result, Path)
+            assert result == tmp_filters_folder
 
     def test_raises_for_nonexistent_directory(self):
         """ When a nonexistent directory path is set, it should raise FileNotFoundError. """
-        with pytest.raises(FileNotFoundError, match='Custom filters folder does not exist'):
-            Config.set_custom_filters_folder('/some/string/path')
+        with (
+            pytest.raises(FileNotFoundError, match='Custom filters folder does not exist'),
+            Config.override(custom_filters_folder='/some/string/path'),
+        ):
+            pass
 
 
 class TestCachedFiltersFolder:
@@ -199,44 +201,44 @@ class TestCachedFiltersFolder:
     @patch.object(Config, '_default_cached_filters_folder', return_value=Path('/fake/cache/astrocolor/filters'))
     def test_returns_default_path(self, mock_default: MagicMock):  # pyright: ignore[reportUnusedParameter]
         """ Simulate an environment without creating real directories on disk. """
-        Config._cached_filters_path = None  # pyright: ignore[reportPrivateUsage]
-        result = Config.get_cached_filters_folder()
-        assert isinstance(result, Path)
-        expected_default = Path('/fake/cache/astrocolor/filters')
-        assert str(result) == str(expected_default)
+        with Config.override(cached_filters_folder=None):
+            result = Config.get_cached_filters_folder()
+            assert isinstance(result, Path)
+            expected_default = Path('/fake/cache/astrocolor/filters')
+            assert str(result) == str(expected_default)
 
     def test_returns_custom_path_from_path(self, tmp_filters_folder: Path):
         """ When a custom Path is set, it should return that path. """
-        # Reset directly to bypass the setter's guard and conftest fixture
-        Config._cached_filters_path = None  # pyright: ignore[reportPrivateUsage]
-        Config.set_cached_filters_folder(tmp_filters_folder)
-        result = Config.get_cached_filters_folder()
-        assert isinstance(result, Path)
-        assert result == tmp_filters_folder
+        with Config.override(cached_filters_folder=tmp_filters_folder):
+            result = Config.get_cached_filters_folder()
+            assert isinstance(result, Path)
+            assert result == tmp_filters_folder
 
     def test_returns_path_from_str(self, tmp_filters_folder: Path):
         """ When a str is set, it should return the Path instance. """
-        Config.set_cached_filters_folder(str(tmp_filters_folder))
-        result = Config.get_cached_filters_folder()
-        assert isinstance(result, Path)
-        assert result == tmp_filters_folder
+        with Config.override(cached_filters_folder=str(tmp_filters_folder)):
+            result = Config.get_cached_filters_folder()
+            assert isinstance(result, Path)
+            assert result == tmp_filters_folder
 
     @patch('astrocolor.config.platform.system', return_value='Linux')
     def test_restores_default_when_set_none(self, mock_system: MagicMock):  # pyright: ignore[reportUnusedParameter]
         """ Setting None should restore the platform-specific default path. """
-        # Reset directly to bypass the setter's guard and conftest fixture
-        Config._cached_filters_path = None  # pyright: ignore[reportPrivateUsage]
-        Config.set_cached_filters_folder(None)
-        result = Config.get_cached_filters_folder()
-        assert isinstance(result, Path)
-        xdg_cache = os.environ.get('XDG_CACHE_HOME') or (Path.home() / '.cache')
-        expected_default = Path(xdg_cache) / 'astrocolor' / 'filters'
-        assert str(result) == str(expected_default)
+        with Config.override(cached_filters_folder=None):
+            Config.set_cached_filters_folder(None)
+            result = Config.get_cached_filters_folder()
+            assert isinstance(result, Path)
+            xdg_cache = os.environ.get('XDG_CACHE_HOME') or (Path.home() / '.cache')
+            expected_default = Path(xdg_cache) / 'astrocolor' / 'filters'
+            assert str(result) == str(expected_default)
 
     def test_raises_for_nonexistent_directory(self):
         """ When a nonexistent directory path is set, it should raise FileNotFoundError. """
-        with pytest.raises(FileNotFoundError, match='Cached filters folder does not exist'):
-            Config.set_cached_filters_folder('/some/string/path')
+        with (
+            pytest.raises(FileNotFoundError, match='Cached filters folder does not exist'),
+            Config.override(cached_filters_folder='/some/string/path'),
+        ):
+            pass
 
 
 class TestBundledFiltersFolder:
@@ -280,6 +282,30 @@ class TestConfigOverride:
             Config.override(allow_internet_access=not original),
         ):
             raise RuntimeError('boom')
+        assert Config.allow_internet_access is original
+
+    def test_restores_earlier_setting_when_later_name_is_unknown(self):
+        original = Config.allow_internet_access
+        with (
+            pytest.raises(AttributeError, match='no setting named "unknown_setting"'),
+            Config.override(
+                allow_internet_access=not original,
+                unknown_setting=True,
+            ),
+        ):
+            pass
+        assert Config.allow_internet_access is original
+
+    def test_restores_earlier_setting_when_later_setter_fails(self):
+        original = Config.allow_internet_access
+        with (
+            pytest.raises(FileNotFoundError, match='Cached filters folder does not exist'),
+            Config.override(
+                allow_internet_access=not original,
+                cached_filters_folder='/missing/astrocolor/cache',
+            ),
+        ):
+            pass
         assert Config.allow_internet_access is original
 
     def test_nested_overrides_restore_previous_values(self):
