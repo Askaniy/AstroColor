@@ -218,6 +218,17 @@ def cube_uncertainty_ignored_warning(name: object = None) -> None:
     )
     _warn(msg + _name_suffix(name) + '.', CubeUncertaintyIgnoredWarning)
 
+class GamutClippingWarning(UncertaintyLossWarning):
+    """ Color values were desaturated, but the uncertainty is still pre-clipping. """
+
+def gamut_clipping_warning(color_system: str, name: object = None) -> None:
+    msg = (
+        f'Color values were desaturated to fit the {color_system} gamut; '
+        'the uncertainty still describes the pre-desaturation values '
+        'and was not recomputed'
+    )
+    _warn(msg + _name_suffix(name) + '.', GamutClippingWarning)
+
 class SpatialAxisWarning(UserWarning):
     """ The spatial (brightness) axis is empty or degenerate. """
 

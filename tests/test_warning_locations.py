@@ -25,6 +25,7 @@ from astrocolor import errors
 from astrocolor.errors import (
     CubeUncertaintyIgnoredWarning,
     ErasingCorrelationsWarning,
+    GamutClippingWarning,
     LowOverlapWarning,
     MissingDerivativeWarning,
     NonFiniteScaleWarning,
@@ -107,6 +108,11 @@ _WARNING_CALLS: tuple[tuple[str, Callable[[], None], type[Warning]], ...] = (
         'cube_uncertainty_ignored_warning',
         partial(errors.cube_uncertainty_ignored_warning, 'demo'),
         CubeUncertaintyIgnoredWarning,
+    ),
+    (
+        'gamut_clipping_warning',
+        partial(errors.gamut_clipping_warning, 'sRGB', 'demo'),
+        GamutClippingWarning,
     ),
     (
         'empty_spatial_axis_warning',
@@ -280,6 +286,18 @@ class TestPublicWarningLocations:
             line = _next_line()
             _ = ac.ColorPoint([1., nan, 0.2])
         _assert_single_warning_at(caught, line, NonFiniteValuesWarning)
+
+    def test_gamut_clipping_through_conversion(self) -> None:
+        color = ac.ColorPoint(
+            [0.25146044, -0.26420973, 1.2808453],
+            np.eye(3) * 0.01,
+            color_system=ac.xyz_color_system,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            line = _next_line()
+            _ = color.to_color_system(ac.ColorSystem('sRGB'))
+        _assert_single_warning_at(caught, line, GamutClippingWarning)
 
     def test_render_through_uncertainty_scale_overflow(self) -> None:
         # The display factor is finite, but its square overflows, so

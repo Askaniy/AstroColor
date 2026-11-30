@@ -9,6 +9,7 @@ import pytest
 import astrocolor as ac
 from astrocolor.errors import (
     AsymmetricCovarianceError,
+    GamutClippingWarning,
     InconsistentDimensionError,
     IndefiniteCovarianceError,
     InvalidColorChannelsError,
@@ -372,7 +373,8 @@ class TestColorObjectUncertainty:
         color = ac.ColorPoint(np.array([0.2, 0.3, 0.4]), covariance)
         target_system = ac.ColorSystem('sRGB')
 
-        converted = color.to_color_system(target_system)
+        with pytest.warns(GamutClippingWarning):
+            converted = color.to_color_system(target_system)
 
         actual = converted.covariance_matrix
         assert actual is not None
@@ -389,7 +391,9 @@ class TestColorObjectUncertainty:
         source_system = color.color_system
         target_system = ac.ColorSystem('sRGB')
 
-        restored = color.to_color_system(target_system).to_color_system(source_system)
+        with pytest.warns(GamutClippingWarning):
+            converted = color.to_color_system(target_system)
+        restored = converted.to_color_system(source_system)
 
         actual = restored.covariance_matrix
         assert actual is not None
@@ -630,6 +634,19 @@ class TestGammaCorrectedInput:
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=0.)
 
 
+def _out_of_gamut_xyz_color() -> ac.ColorPoint:
+    """ A color outside the sRGB gamut with a full covariance. """
+    return ac.ColorPoint(
+        [0.25146044, -0.26420973, 1.2808453],
+        [
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.16],
+        ],
+        color_system=ac.xyz_color_system,
+    )
+
+
 class TestGamutHandling:
     """ Out-of-gamut colors are desaturated without changing their shape. """
 
@@ -639,7 +656,10 @@ class TestGamutHandling:
             color_system=ac.xyz_color_system,
         )
 
-        converted = color.to_color_system(ac.ColorSystem('sRGB'))
+        # Without an uncertainty there is no pre-clipping covariance to warn about.
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', GamutClippingWarning)
+            converted = color.to_color_system(ac.ColorSystem('sRGB'))
 
         assert converted.spectral_dist.shape == (3,)
         np.testing.assert_allclose(converted.spectral_dist, [1.2686396, 0., 2.10821783], rtol=1e-6)
@@ -661,6 +681,94 @@ class TestGamutHandling:
         minimum = float(raw[:, 1].min())
         np.testing.assert_allclose(converted[:, 1], raw[:, 1] - minimum)
         assert np.all(converted >= 0)
+
+    def test_out_of_gamut_conversion_keeps_preclip_covariance(self):
+        source = ac.xyz_color_system
+        target = ac.ColorSystem('sRGB')
+        color = _out_of_gamut_xyz_color()
+        assert color.uncertainty is not None
+
+        with pytest.warns(GamutClippingWarning, match='sRGB gamut'):
+            converted = color.to_color_system(target)
+        matrix = target.inv_matrix @ source.matrix
+        raw: npt.NDArray[np.floating] = matrix @ color.spectral_dist
+        minimum_index = int(np.argmin(raw))
+        clipped: npt.NDArray[np.floating] = raw - min(float(raw.min()), 0.)
+
+        # Desaturation changes the values but not the reported uncertainty.
+        np.testing.assert_allclose(converted.spectral_dist, clipped)
+        assert not np.allclose(converted.spectral_dist, raw)
+        assert converted.spectral_dist[minimum_index] == 0.
+
+        assert converted.uncertainty is not None
+        expected = color.uncertainty.propagate(matrix).covariance_matrix
+        actual = converted.uncertainty.covariance_matrix
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=0.)
+
+        # The covariance after linearizing `y = x - min(x)` is different:
+        # clipping sets the minimum channel to a constant, and its own
+        # variance is not supposed to disappear from the reported result.
+        jacobian = np.eye(3)
+        jacobian[:, minimum_index] -= 1.
+        post_clip = jacobian @ expected @ jacobian.T
+        assert not np.allclose(actual, post_clip)
+        assert actual[minimum_index, minimum_index] > 0.
+
+    def test_render_keeps_preclip_covariance_on_conversion(self):
+        source = ac.xyz_color_system
+        target = ac.ColorSystem('sRGB')
+        color = _out_of_gamut_xyz_color()
+        assert color.uncertainty is not None
+        settings = ac.DisplaySettings(
+            color_system=target,
+            gamma_correction=False,
+            maximize_brightness=False,
+        )
+
+        with pytest.warns(GamutClippingWarning, match='sRGB gamut'):
+            rendered, uncertainty = color.render(settings)
+
+        matrix = target.inv_matrix @ source.matrix
+        raw: npt.NDArray[np.floating] = matrix @ color.spectral_dist
+        clipped: npt.NDArray[np.floating] = raw - min(float(raw.min()), 0.)
+        np.testing.assert_allclose(rendered, clipped)
+
+        assert uncertainty is not None
+        expected = color.uncertainty.propagate(matrix).covariance_matrix
+        np.testing.assert_allclose(
+            uncertainty.covariance_matrix,
+            expected,
+            rtol=1e-12,
+            atol=0.,
+        )
+
+    def test_in_gamut_conversion_does_not_warn(self):
+        color = ac.ColorPoint(
+            [0.3, 0.3, 0.3],
+            np.eye(3) * 0.01,
+            color_system=ac.xyz_color_system,
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', GamutClippingWarning)
+            converted = color.to_color_system(ac.ColorSystem('sRGB'))
+
+        assert np.all(converted.spectral_dist >= 0.)
+
+    def test_grayscale_suppresses_gamut_warning(self):
+        # `grayscale()` returns only Y and discards the uncertainty, so the
+        # gamut-clipping contract does not apply to its result.
+        color = ac.ColorPoint(
+            [0.5, 0.5, -0.2],
+            np.eye(3) * 0.01,
+            color_system=ac.ColorSystem('sRGB'),
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', GamutClippingWarning)
+            grayscale = color.grayscale()
+
+        assert np.isfinite(grayscale)
 
 
 class TestDisplaySettings:

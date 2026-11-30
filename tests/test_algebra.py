@@ -15,6 +15,7 @@ from astrocolor.auxiliary import (
 from astrocolor.config import Config
 from astrocolor.errors import (
     ErasingCorrelationsWarning,
+    GamutClippingWarning,
     InconsistentUncertaintyShapeError,
     NonFiniteValuesWarning,
     SpatialAxisWarning,
@@ -1116,7 +1117,8 @@ class TestCovarianceHandling:
         color = ac.ColorPoint(np.array([0.2, 0.3, 0.4]), covariance)
         new_system = ac.ColorSystem('sRGB', 'Illuminant E')
 
-        converted = color.to_color_system(new_system)
+        with pytest.warns(GamutClippingWarning):
+            converted = color.to_color_system(new_system)
 
         xyz_values, xyz_covariance = color.color_system.rgb_to_xyz(
             color.spectral_dist, color.covariance_matrix

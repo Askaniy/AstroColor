@@ -44,6 +44,7 @@ from .errors import (
     InconsistentDimensionError,
     InvalidColorChannelsError,
     UncertaintyOverflowError,
+    gamut_clipping_warning,
     missing_derivative_warning,
     non_finite_scale_warning,
     non_finite_values_warning,
@@ -70,7 +71,9 @@ class DisplaySettings:
     - `gamma_correction`: apply the transfer function of the target color
       space. Each color space uses its own curve (sRGB, gamma 2.2, ProPhoto,
       Rec. 709, etc.); linear spaces use the identity.
-    - `maximize_brightness`: normalize the output to its brightest value.
+    - `maximize_brightness`: normalize the output to its brightest value. The
+      maximum is treated as an exact display scale, not as a random variable;
+      see `ColorObject.render()` for the uncertainty contract.
     - `scale_factor`: multiply the output by a non-negative constant.
     """
 
@@ -262,8 +265,33 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         transfer functions are not involved. If the target system defines the
         same transform as the current one, no matrix conversion is performed.
 
-        Attention! For saturated colors, color system conversion is not always reversible!
+        Gamut handling is a display approximation. If the converted values
+        contain negative channels, each affected point or pixel is shifted by
+        the same offset so that its minimum becomes zero (desaturation):
+        `spectral_dist -= min(spectral_dist, 0)`. `uncertainty` is propagated
+        through the linear color-system matrix only and is not recomputed after
+        this nonlinear step; it describes the values before desaturation. An
+        error on a channel that desaturation sets to zero is therefore
+        retained, and the returned values and uncertainty refer to slightly
+        different quantities. Recomputing the covariance after gamut clipping
+        is a separate operation and is not performed here.
+
+        This also means that conversion is not reversible for saturated colors:
+        the offset removed by desaturation is not stored.
+
+        When desaturation actually happens and the object has an uncertainty,
+        `GamutClippingWarning` is emitted: the uncertainty is not recomputed
+        after clipping.
         """
+        return self._to_color_system(new_color_system, warn_on_gamut_clipping=True)
+
+    def _to_color_system(
+        self,
+        new_color_system: ColorSystem,
+        *,
+        warn_on_gamut_clipping: bool,
+    ) -> Self:
+        """ Implements `to_color_system()`; `grayscale()` suppresses the warning. """
         source_system = self._color_system
         # Perf: `deepcopy` walked the whole `ColorSystem` (color space,
         # primaries, matrices) for every conversion, although only
@@ -292,6 +320,8 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
             # We're not in the color system gamut: approximate by desaturating
             # 1D implementation: rgb -= np.min(rgb)
             output.spectral_dist -= np.minimum(minimum, 0.)
+            if warn_on_gamut_clipping and output.uncertainty is not None:
+                gamut_clipping_warning(new_color_system.color_space_name, self.name)
         return output
 
     def render(
@@ -305,9 +335,23 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         brightness, applies `scale_factor` and the target color space transfer
         function. The object itself is not modified.
 
-        The uncertainty is propagated through every step by first-order
-        linearization. The brightest value used by `maximize_brightness` is
-        treated as a fixed constant, so correlations with it are not included.
+        Gamut handling follows the contract of `to_color_system()`: if the
+        target system requires desaturation, the values are shifted but the
+        uncertainty is not recomputed after that nonlinear step and still
+        describes the values before desaturation. Such a conversion emits
+        `GamutClippingWarning` when the object has an uncertainty.
+
+        The uncertainty is propagated through color-system conversion, display
+        scaling and transfer encoding by first-order linearization.
+        `maximize_brightness` is a display normalization: the brightest value
+        in the array (across channels and pixels) is the reference that sets
+        the scale, and it is treated as an exact constant. Its own uncertainty
+        is not propagated, so the common-mode error that it would add to every
+        channel is omitted. This is intentional: normalization chooses the
+        absolute scale of the display and should not inflate the errors of the
+        normalized color. Use `maximize_brightness=False` when absolute
+        brightness uncertainty is needed.
+
         Returns `(values, uncertainty)`; `uncertainty` is `None` when the
         object has no uncertainty.
 
@@ -470,8 +514,15 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         return tuple(output)
 
     def grayscale(self) -> npt.NDArray[np.floating] | float:
-        """ Converts color to linear grayscale using CIE 1931 luminance (Y in XYZ color space) """
-        sd = self.to_color_system(xyz_color_system).spectral_dist
+        """
+        Converts color to linear grayscale using CIE 1931 luminance (Y in XYZ color space).
+
+        The result carries no uncertainty, so gamut desaturation during the
+        conversion does not emit `GamutClippingWarning`.
+        """
+        sd = self._to_color_system(
+            xyz_color_system, warn_on_gamut_clipping=False
+        ).spectral_dist
         return cast(npt.NDArray[np.floating] | float, sd[1])
 
     @property
