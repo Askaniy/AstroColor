@@ -48,6 +48,11 @@ def photospectral_cube(ubv_filter_set: ac.FilterSet) -> ac.PhotospectralCube:
 
 
 @pytest.fixture(scope='session')
+def photospectrum_ubv(ubv_filter_set: ac.FilterSet) -> ac.Photospectrum:
+    return ac.Photospectrum(ubv_filter_set, [1., 2., 3.])
+
+
+@pytest.fixture(scope='session')
 def color_image(spectral_cube: ac.SpectralCube) -> ac.ColorImage:
     return ac.ColorImage.from_spectral_data(spectral_cube)
 
@@ -122,6 +127,14 @@ def test_photometry_v_cube(
     v_filter: ac.Filter,
 ) -> None:
     benchmark(ac.get_photometry, spectral_cube, v_filter)
+
+
+def test_photometry_photospectral_to_filter(
+    benchmark: BenchmarkFixture,
+    photospectrum_ubv: ac.Photospectrum,
+    v_filter: ac.Filter,
+) -> None:
+    benchmark(ac.get_photometry, photospectrum_ubv, v_filter)
 
 
 def test_photometry_ubv_cube(

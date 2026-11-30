@@ -1,4 +1,6 @@
-"""Tests for spectrometry, photometry, scaling and the overlap policy."""
+"""
+Tests for spectrometry, photometry, scaling and the overlap policy.
+"""
 
 import warnings
 from typing import assert_type, cast
@@ -39,6 +41,14 @@ def _box(lo: float, hi: float, name: str = 'box') -> ac.Filter:
 def _far_filter() -> ac.Filter:
     nm = np.arange(1000, 1101, 5, dtype=float)
     return ac.Filter(nm, np.ones_like(nm), name='far')
+
+
+def _gap_photospectrum() -> ac.Photospectrum:
+    """ U and R photometry with an uncovered gap between them. """
+    filters = ac.FilterSet.from_filters([
+        _box(400, 500, 'u'), _box(600, 700, 'r'),
+    ])
+    return ac.Photospectrum(filters, [1., 2.])
 
 
 class TestGetSpectrometry:
@@ -350,15 +360,88 @@ class TestPhotometryOverlap:
         with pytest.warns(LowOverlapWarning):
             _ = ac.get_photometry(spectral_cube, band)
 
-    def test_photospectral_target_is_exempt(self) -> None:
-        # Photospectral data are reconstructed, not extrapolated, so coverage
-        # of a wavelength grid is not defined for them.
-        ubv = ac.FilterSet.get('Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V')
+    def test_photospectral_band_inside_input_support_is_silent(self) -> None:
+        # The output band is fully covered by the input filters: reconstruction
+        # does not have to invent data, even though the data are not a spectrum.
+        ubv = ac.FilterSet.get(
+            'Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V'
+        )
         photospectrum = ac.Photospectrum(ubv, [1., 2., 3.])
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             _ = ac.get_photometry(photospectrum, ac.Filter.get('Generic/Bessell.V'))
         assert not _overlap_warnings(caught)
+
+    def test_photospectral_gap_between_input_filters_warns(self) -> None:
+        photospectrum = _gap_photospectrum()
+        with pytest.warns(LowOverlapWarning) as record:
+            _ = ac.get_photometry(photospectrum, _box(520, 580, 'v'))
+        assert len(record) == 1
+        message = str(record[0].message)
+        assert 'The input filter set covers only 0.0%' in message
+        assert 'the "v" filter' in message
+
+    def test_photospectral_partial_support_uses_band_integral(self) -> None:
+        # The output band crosses both input filters and their gap. Its
+        # transmission inside the 400-500 and 600-700 support is 22 of 41
+        # points; a min..max check would wrongly report full coverage.
+        photospectrum = _gap_photospectrum()
+        with pytest.warns(LowOverlapWarning, match='covers only 53.7%'):
+            _ = ac.get_photometry(photospectrum, _box(450, 650, 'wide'))
+
+    def test_photospectral_filter_set_reports_uncovered_band(self) -> None:
+        # The covered R band must not hide the uncovered V band in the output set.
+        photospectrum = _gap_photospectrum()
+        output = ac.FilterSet.from_filters([
+            _box(520, 580, 'v'), _box(600, 700, 'r'),
+        ])
+        with pytest.warns(LowOverlapWarning) as record:
+            _ = ac.get_photometry(photospectrum, output)
+        assert len(record) == 1
+        message = str(record[0].message)
+        assert 'the "v" filter' in message
+        assert 'the "r" filter' not in message
+
+    def test_photospectral_overlap_policies(self) -> None:
+        photospectrum = _gap_photospectrum()
+        band = _box(520, 580, 'v')
+        with pytest.raises(InsufficientOverlapError, match='The input filter set'):
+            _ = ac.get_photometry(photospectrum, band, overlap='error')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(photospectrum, band, overlap='extrapolate')
+        assert not _overlap_warnings(caught)
+
+    @pytest.mark.parametrize('shape', [(2,), (2, 2), (2, 2, 2)])
+    def test_photospectral_support_warns_once_in_every_dimension(
+        self, shape: tuple[int, ...]
+    ) -> None:
+        input_filters = ac.FilterSet.from_filters([
+            _box(400, 500, 'u'), _box(600, 700, 'r'),
+        ])
+        classes = (ac.Photospectrum, ac.PhotospectralSet, ac.PhotospectralCube)
+        cls = classes[len(shape) - 1]
+        photospectral = cls(input_filters, np.ones(shape))
+        with pytest.warns(LowOverlapWarning) as record:
+            _ = ac.get_photometry(photospectral, _box(520, 580, 'v'))
+        assert len(record) == 1
+
+    def test_same_photospectral_filter_set_short_circuits_overlap(self) -> None:
+        ubv = ac.FilterSet.get(
+            'Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V'
+        )
+        photospectrum = ac.Photospectrum(ubv, [1., 2., 3.])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(photospectrum, ubv, overlap='error')
+        assert not _overlap_warnings(caught)
+
+    def test_stub_photospectral_target_is_silent(self) -> None:
+        # Both the input filter set and the output profile are all-zero stubs.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _ = ac.get_photometry(ac.Photospectrum.stub(), ac.Filter.stub())
+        assert not caught
 
     def test_zero_total_filter_is_silent(self) -> None:
         # Stub profiles have zero integral; coverage must not divide by zero.

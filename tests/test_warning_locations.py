@@ -333,6 +333,23 @@ class TestPublicWarningLocations:
             _ = ac.get_photometry(spectrum, band)
         _assert_single_warning_at(caught, line, LowOverlapWarning)
 
+    def test_photometry_to_photometry_extrapolation(self) -> None:
+        filter_nm = np.arange(400, 801, 5, dtype=float)
+        input_filter = ac.Filter(
+            filter_nm[(filter_nm >= 500) & (filter_nm <= 700)],
+            np.ones(41),
+            name='input',
+        )
+        photospectrum = ac.Photospectrum(
+            ac.FilterSet.from_filters([input_filter]), [1.],
+        )
+        band = ac.Filter(filter_nm, np.ones_like(filter_nm), name='box')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            line = _next_line()
+            _ = ac.get_photometry(photospectrum, band)
+        _assert_single_warning_at(caught, line, LowOverlapWarning)
+
     def test_spectrometry_extrapolation(self) -> None:
         nm = np.arange(500, 701, 5, dtype=float)
         spectrum = ac.Spectrum(nm, np.ones_like(nm))

@@ -55,12 +55,16 @@ def _validate_overlap(overlap: str) -> None:
         raise ValueError(f'overlap must be one of {choices}, not {overlap!r}')
 
 
-def _source_bounds(target: SpectralObject) -> tuple[float, float]:
+def _source_bounds(
+    target: SpectralObject | PhotospectralObject,
+) -> tuple[float, float]:
     """ Returns the first and last source wavelengths. """
-    return (
-        float(cast(int, target.wavelength_nm[0])),
-        float(cast(int, target.wavelength_nm[-1])),
+    wavelengths = (
+        target.filter_set.wavelength_nm
+        if isinstance(target, PhotospectralObject)
+        else target.wavelength_nm
     )
+    return float(cast(int, wavelengths[0])), float(cast(int, wavelengths[-1]))
 
 
 def _interval_coverage(
@@ -89,7 +93,7 @@ def _filter_names(bandpass: FilterSet) -> list[object]:
 
 
 def _band_coverages(
-    target: SpectralObject,
+    target: SpectralObject | PhotospectralObject,
     bandpass: Filter | FilterSet,
 ) -> list[tuple[object, float]]:
     """
@@ -100,22 +104,32 @@ def _band_coverages(
     filter grid: the zero edges of a normalized profile carry no weight and
     must not count as missing data. Absolute weights also keep the metric
     meaningful for profiles with negative values.
+
+    For photospectral data the source is the support of the input filter set,
+    not a continuous range: reconstruction cannot recover a band that lies in a
+    gap between the input filters.
     """
-    source_min, source_max = _source_bounds(target)
+    if isinstance(target, PhotospectralObject):
+        filter_set = target.filter_set
+        profiles: npt.NDArray[np.floating] = filter_set.spectral_dist
+        support = np.any(profiles, axis=1)
+        inside = np.isin(bandpass.wavelength_nm, filter_set.wavelength_nm[support])
+    else:
+        source_min, source_max = _source_bounds(target)
+        inside = (bandpass.wavelength_nm >= source_min) & (
+            bandpass.wavelength_nm <= source_max
+        )
     if isinstance(bandpass, Filter):
         weights = cast(
             npt.NDArray[np.floating],
             np.abs(bandpass.spectral_dist.reshape(1, -1)),
         )
-        band_nm = bandpass.wavelength_nm
         names: list[object] = [
             bandpass.name if bandpass.name is not None else 'band 0'
         ]
     else:
         weights = cast(npt.NDArray[np.floating], np.abs(bandpass.spectral_dist.T))
-        band_nm = bandpass.wavelength_nm
         names = _filter_names(bandpass)
-    inside = (band_nm >= source_min) & (band_nm <= source_max)
     totals = weights.sum(axis=1)
     # A zero-total profile is a stub or another degenerate result. It carries
     # no transmission weight, so treat it as covered instead of dividing by zero.
@@ -133,17 +147,22 @@ def _band_coverages(
 def _report_overlap(
     coverage: float,
     subject: str,
-    target: SpectralObject,
+    target: SpectralObject | PhotospectralObject,
     overlap: OverlapPolicy,
     also: str = '',
+    source: str | None = None,
 ) -> None:
     """ Raises or warns according to the configured overlap policy. """
     source_min, source_max = _source_bounds(target)
     if overlap == 'error':
         raise InsufficientOverlapError(
-            coverage, source_min, source_max, subject, target.name, also
+            coverage, source_min, source_max, subject, target.name, also,
+            source=source,
         )
-    low_overlap_warning(coverage, source_min, source_max, subject, target.name, also)
+    low_overlap_warning(
+        coverage, source_min, source_max, subject, target.name, also,
+        source=source,
+    )
 
 
 def _check_spectrometry_overlap(
@@ -157,7 +176,9 @@ def _check_spectrometry_overlap(
 
     Analytic physical models are defined everywhere, filter profiles are
     extended with zeros by design, and photospectral data are reconstructed
-    rather than extrapolated, so none of them has a coverage limit.
+    rather than extrapolated on the chosen grid, so none of them has a coverage
+    limit here. `_check_photometry_overlap()` checks photospectral output bands
+    against the input filter support separately.
     """
     if overlap == 'extrapolate' or isinstance(
         target, (FilterObject, PhotospectralObject, PhysicalModel)
@@ -180,11 +201,11 @@ def _check_photometry_overlap(
 
     The coverage is transmission-weighted, so the zero edges of a filter do not
     count as missing data. Filters are checked individually because a filter set
-    may mix covered and uncovered bands.
+    may mix covered and uncovered bands. Photospectral data are checked against
+    the support of their input filter set rather than against a reconstructed
+    wavelength range.
     """
-    if overlap == 'extrapolate' or isinstance(
-        target, (FilterObject, PhotospectralObject)
-    ):
+    if overlap == 'extrapolate' or isinstance(target, FilterObject):
         return
     insufficient = [
         item for item in _band_coverages(target, bandpass)
@@ -199,7 +220,12 @@ def _check_photometry_overlap(
         for band_name, coverage in insufficient[1:]
     )
     subject = f'the "{worst_name}" filter'
-    _report_overlap(worst_coverage, subject, target, overlap, also)
+    source = (
+        'The input filter set'
+        if isinstance(target, PhotospectralObject)
+        else None
+    )
+    _report_overlap(worst_coverage, subject, target, overlap, also, source=source)
 
 
 @overload
@@ -322,7 +348,9 @@ def get_spectrometry(
       at least 99% of its length lies inside the source data. Analytic physical
       models, filter profiles, and photospectral data are exempt: the first are
       defined everywhere, the second are extended with zeros by design, and the
-      third are reconstructed rather than extrapolated.
+      third are reconstructed rather than extrapolated on the chosen grid.
+      `get_photometry()` checks photospectral output bands against the input
+      filter support separately.
 
     Returns:
     - A new object with data determined at the specified wavelengths.
@@ -458,9 +486,10 @@ def get_photometry(
     `InsufficientOverlapError`, and `'extrapolate'` stays silent. A band is
     treated as covered when at least 99% of its transmission integral lies
     inside the source data range, so the zero edges of a filter do not count as
-    missing. Filter profiles and photospectral data are exempt: the former are
-    zero-filled by design, and the latter are reconstructed rather than
-    extrapolated.
+    missing. For photospectral data the source range is the support of the input
+    filter set: reconstruction cannot add information outside it, and a gap
+    between input filters is not covered. Filter profiles are exempt because
+    they are zero-filled by design.
 
     Args:
     - target: (Photo)spectral data to measure.

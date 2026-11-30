@@ -127,11 +127,17 @@ def _overlap_message(
     also: str,
     *,
     extrapolated: bool,
+    source: str | None = None,
 ) -> str:
     """ Formats the shared body of the overlap error and warning. """
     tail = 'is extrapolated' if extrapolated else 'would be extrapolated'
+    source_text = (
+        f'The data range {source_min:.0f}..{source_max:.0f} nm'
+        if source is None
+        else source
+    )
     message = (
-        f'The data range {source_min:.0f}..{source_max:.0f} nm covers only '
+        f'{source_text} covers only '
         f'{coverage:.1%} of {subject}; the rest {tail}'
     )
     if also:
@@ -149,9 +155,12 @@ class InsufficientOverlapError(AstroColorError, ValueError):
         subject: str,
         name: object = None,
         also: str = '',
+        *,
+        source: str | None = None,
     ):
         message = _overlap_message(
-            coverage, source_min, source_max, subject, also, extrapolated=False
+            coverage, source_min, source_max, subject, also,
+            extrapolated=False, source=source,
         )
         hint = 'Use overlap="extrapolate" to allow extrapolation.'
         super().__init__(message + _name_suffix(name) + '. ' + hint)
@@ -285,8 +294,11 @@ def low_overlap_warning(
     subject: str,
     name: object = None,
     also: str = '',
+    *,
+    source: str | None = None,
 ) -> None:
     message = _overlap_message(
-        coverage, source_min, source_max, subject, also, extrapolated=True
+        coverage, source_min, source_max, subject, also,
+        extrapolated=True, source=source,
     )
     _warn(message + _name_suffix(name) + '.', LowOverlapWarning)
