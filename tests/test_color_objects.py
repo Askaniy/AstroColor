@@ -629,30 +629,6 @@ class TestGammaCorrectedInput:
         expected = np.broadcast_to(expected_shared[:, :, np.newaxis], (3, 3, 2))
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=0.)
 
-    def test_gamma_corrected_input_ignores_correlations_when_disabled(self):
-        system = ac.ColorSystem('sRGB', 'Illuminant E')
-        encoded = np.array([0.5, 0.25, 0.1])
-        covariance = np.array([
-            [0.01, 0.002, 0.001],
-            [0.002, 0.02, 0.003],
-            [0.001, 0.003, 0.03],
-        ])
-
-        with ac.Config.override(ignore_correlations=True):
-            color = ac.ColorPoint(
-                encoded, covariance, color_system=system, gamma_corrected=True
-            )
-
-        assert color.uncertainty is not None
-        assert not color.uncertainty.is_covariance
-        standard_deviation = color.standard_deviation
-        assert standard_deviation is not None
-        np.testing.assert_allclose(
-            standard_deviation,
-            srgb_decode_derivative(encoded) * np.sqrt(np.diag(covariance)),
-            rtol=1e-12,
-        )
-
 
 class TestGamutHandling:
     """ Out-of-gamut colors are desaturated without changing their shape. """
@@ -1332,25 +1308,6 @@ class TestColorErrorColors:
         # Recomputing in XYZ uses the XYZ metric, so the six points generally
         # differ from the merely converted RGB endpoints.
         assert not np.allclose(mapped[0].spectral_dist, recomputed[0].spectral_dist)
-
-    def test_ignore_correlations_reduces_to_channel_errors(self):
-        center = np.array([1., 2., 3.])
-        covariance = np.array([
-            [0.09, 0.05, 0.01],
-            [0.05, 0.04, 0.02],
-            [0.01, 0.02, 0.01],
-        ])
-        with ac.Config.override(ignore_correlations=True):
-            color = ac.ColorPoint(center, covariance)
-            colors = color.error_colors()
-        assert colors is not None
-
-        np.testing.assert_allclose(colors[0].spectral_dist, [1.3, 2., 3.])
-        np.testing.assert_allclose(colors[1].spectral_dist, [0.7, 2., 3.])
-        np.testing.assert_allclose(colors[2].spectral_dist, [1., 2.2, 3.])
-        np.testing.assert_allclose(colors[3].spectral_dist, [1., 1.8, 3.])
-        np.testing.assert_allclose(colors[4].spectral_dist, [1., 2., 3.1])
-        np.testing.assert_allclose(colors[5].spectral_dist, [1., 2., 2.9])
 
     def test_endpoint_overflow_is_reported(self):
         color = ac.ColorPoint([1.7e308, 0., 0.], np.eye(3) * 1e308)

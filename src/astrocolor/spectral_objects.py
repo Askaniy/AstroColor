@@ -506,9 +506,7 @@ class SpectralObject(SpectralAxisObject):
         """
         requested_wavelengths = np.asarray(requested_wavelengths)
         old_wavelengths = self.wavelength_nm
-        uncertainty = (
-            None if self.uncertainty is None else self.uncertainty.compact()
-        )
+        old_uncertainty = self.uncertainty
         # No resampling or extrapolation is needed. Keeping the original
         # covariance here is important: get_spectrometry(clip=True)
         # clips the result afterwards, and its slicing preserves correlations.
@@ -520,11 +518,10 @@ class SpectralObject(SpectralAxisObject):
             output = copy(self)
             output.wavelength_nm = self.wavelength_nm.copy()
             output.spectral_dist = self.spectral_dist.copy()
-            if uncertainty is not None:
-                output.uncertainty = deepcopy(uncertainty)
+            if old_uncertainty is not None:
+                output.uncertainty = deepcopy(old_uncertainty)
             return output
         # Preparing standard deviation for the extrapolated points
-        old_uncertainty = uncertainty
         std = None
         if old_uncertainty is not None:
             std = old_uncertainty.standard_deviation

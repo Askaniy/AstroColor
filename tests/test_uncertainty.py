@@ -3,7 +3,6 @@ from math import sqrt
 from sys import float_info
 
 import numpy as np
-import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
@@ -225,110 +224,6 @@ def test_repr_keeps_standard_deviation_values_for_spectrum():
     text = repr(obj)
 
     assert 'standard_deviation = [0.100, 0.100, ..., 0.100]' in text
-
-
-def test_ignore_correlations_defaults_to_false():
-    assert ac.Config.ignore_correlations is False
-
-
-def test_ignore_correlations_collapses_covariance_input(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    nm = np.arange(500, 601, 5)
-    covariance = np.full((nm.size, nm.size), 0.01)
-    obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
-
-    assert obj.uncertainty is not None
-    assert not obj.uncertainty.is_covariance
-    assert obj.standard_deviation is not None
-    np.testing.assert_allclose(obj.standard_deviation, np.full(nm.size, 0.1))
-    stored = obj.covariance_matrix
-    assert stored is not None
-    np.testing.assert_allclose(stored, np.eye(nm.size) * 0.01)
-
-
-def test_ignore_correlations_collapses_shared_covariance(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    nm = np.arange(500, 601, 5)
-    covariance = np.full((nm.size, nm.size), 0.01)
-    obj = ac.SpectralSet(nm, np.ones((nm.size, 2)), covariance)
-
-    assert obj.uncertainty is not None
-    assert not obj.uncertainty.is_covariance
-    assert obj.standard_deviation is not None
-    assert obj.standard_deviation.shape == (nm.size, 2)
-
-
-def test_ignore_correlations_keeps_propagation_compact(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    nm = np.arange(500, 531, 5)
-    std = np.full(nm.size, 0.1)
-    matrix = np.array([[1., 1., 0., 0., 0., 0., 0.],
-                       [0., 1., 1., 0., 0., 0., 0.]])
-    uncertainty = Uncertainty.from_standard_deviation(std)
-
-    result = uncertainty.propagate(matrix)
-
-    assert not result.is_covariance
-    np.testing.assert_allclose(result.variance, matrix**2 @ std**2)
-
-
-def test_ignore_correlations_collapses_existing_object_on_next_operation(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    nm = np.arange(500, 551, 5)
-    covariance = np.zeros((nm.size, nm.size))
-    covariance[0, 1] = covariance[1, 0] = 0.002
-    np.fill_diagonal(covariance, 0.01)
-    obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
-    assert obj.uncertainty is not None
-    assert obj.uncertainty.is_covariance
-
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    result = obj * 2
-
-    assert result.uncertainty is not None
-    assert not result.uncertainty.is_covariance
-
-
-def test_ignore_correlations_collapses_color_covariance(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    covariance = np.array([
-        [0.01, 0.002, 0.001],
-        [0.002, 0.02, 0.003],
-        [0.001, 0.003, 0.03],
-    ])
-    color = ac.ColorPoint(np.array([0.2, 0.3, 0.4]), covariance)
-
-    assert color.uncertainty is not None
-    assert not color.uncertainty.is_covariance
-    stored = color.covariance_matrix
-    assert stored is not None
-    np.testing.assert_allclose(stored, np.diag(np.diag(covariance)))
-
-
-def test_ignore_correlations_keeps_color_image_upscale_compact(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    covariance = np.ones((3, 3, 2, 3)) * 0.01
-    image = ac.ColorImage(np.ones((3, 2, 3)), covariance)
-
-    upscaled = image.upscale(2)
-
-    assert upscaled.uncertainty is not None
-    assert not upscaled.uncertainty.is_covariance
-    assert upscaled.covariance_matrix is not None
-    assert upscaled.covariance_matrix.shape == (3, 3, 4, 6)
-
-
-def test_ignore_correlations_still_validates_covariance(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-    nm = np.arange(500, 521, 5)
-    covariance = np.eye(nm.size)
-    covariance[0, 0] = np.nan
-
-    with pytest.raises(ValueError):
-        _ = ac.Spectrum(nm, np.ones(nm.size), covariance)
 
 
 @pytest.mark.parametrize(
@@ -642,18 +537,6 @@ def test_spatial_covariance_propagation_rejects_overflow():
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
 
-def test_spatial_covariance_ignore_correlations_rejects_overflow():
-    # With `ignore_correlations` the same data go through a dense matmul,
-    # which honors `errstate`; the post-check must not be needed for it.
-    uncertainty = Uncertainty.from_covariance(np.full((1, 1, 2), 1e308), (1, 2))
-
-    with (
-        ac.Config.override(ignore_correlations=True),
-        pytest.raises(UncertaintyOverflowError, match='Uncertainty propagation'),
-    ):
-        _ = uncertainty.propagate(np.array([[10.]]))
-
-
 class TestMeanSpectrumUncertainty:
     """ Spatial aggregation must not lose the spectral uncertainty. """
 
@@ -744,34 +627,6 @@ class TestMeanSpectrumUncertainty:
         assert result.uncertainty is not None
         assert not result.uncertainty.is_covariance
         np.testing.assert_allclose(result.uncertainty.variance, np.mean(std**2, axis=(1, 2)) / 6)
-
-    def test_mean_spectrum_compacts_covariance_when_correlations_are_ignored(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
-        nm = np.arange(500, 531, 5)
-        rng = np.random.default_rng(2)
-        base = rng.normal(size=(nm.size, nm.size))
-        covariance = np.stack(
-            [
-                (base @ base.T) / nm.size + np.eye(nm.size) * (0.1 + 0.01 * pixel)
-                for pixel in range(4)
-            ],
-            axis=2,
-        )
-        obj = ac.SpectralSet(nm, np.ones((nm.size, 4)), covariance)
-        assert obj.uncertainty is not None
-        assert obj.uncertainty.is_covariance
-
-        monkeypatch.setattr(ac.Config, 'ignore_correlations', True)
-        result = obj.mean_spectrum()
-
-        assert result.uncertainty is not None
-        assert not result.uncertainty.is_covariance
-        diagonal: npt.NDArray[np.floating] = np.diagonal(
-            covariance, axis1=0, axis2=1
-        ).T
-        expected = diagonal.mean(axis=1) / 4
-        np.testing.assert_allclose(result.uncertainty.variance, expected)
 
     def test_mean_spatial_rejects_empty_spatial_axis(self):
         uncertainty = Uncertainty.from_standard_deviation(

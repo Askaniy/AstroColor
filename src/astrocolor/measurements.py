@@ -306,8 +306,9 @@ def get_spectrometry(
 
     If the source does not cover the requested range, the missing part is
     extrapolated. The `overlap` policy controls whether that is reported. The
-    `clip` flag controls whether the result is finally limited to the requested
-    grid or keeps the grid produced by the source.
+    independent `clip` flag controls only the returned wavelength grid: whether
+    the result is finally limited to the requested grid or keeps the grid
+    produced by the source.
 
     Args:
     - requested_wavelengths: Wavelength values to determine at.

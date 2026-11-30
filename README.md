@@ -80,7 +80,7 @@ Spectral, photospectral and filter objects support `+`, `-`, `*` and `/` with sc
 
 ### Uncertainty
 
-Spectral, photospectral and color objects accept standard deviations or a full covariance matrix and keep the most compact representation. Uncertainty propagates through arithmetic, reconstruction, scaling and color conversion; `scale_to_match_value()` and albedo constraints add a fully correlated multiplicative component. Set `Config.ignore_correlations = True` to drop off-diagonal terms. `get_photometry(..., Filter)` returns `(value, standard deviation)`; with a `FilterSet`, it returns a photospectral object with a `standard_deviation` attribute.
+Spectral, photospectral and color objects accept standard deviations or a full covariance matrix and keep the most compact representation. Uncertainty propagates through arithmetic, reconstruction, scaling and color conversion; `scale_to_match_value()` and albedo constraints add a fully correlated multiplicative component. `get_photometry(..., Filter)` returns `(value, standard deviation)`; with a `FilterSet`, it returns a photospectral object with a `standard_deviation` attribute.
 
 `render()` returns `(values, uncertainty)`; `uncertainty` is `None` when it cannot be propagated. `error_colors()` returns six linear colors at the 1σ principal-axis endpoints of a color covariance ellipsoid, or `None` without uncertainty.
 

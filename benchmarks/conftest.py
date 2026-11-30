@@ -74,13 +74,6 @@ def include_cube_uncertainty() -> Generator[None]:
         yield
 
 
-@pytest.fixture()
-def ignore_correlations() -> Generator[None]:
-    """Measure the compact path without changing the session-wide flag."""
-    with Config.override(ignore_correlations=True):
-        yield
-
-
 @pytest.fixture(scope='session')
 def color_values() -> npt.NDArray[np.floating]:
     return np.array([0.2, 0.3, 0.4])

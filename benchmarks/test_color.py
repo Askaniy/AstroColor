@@ -99,17 +99,6 @@ def test_color_point_to_equivalent_system(
     benchmark(color_points['compact'].to_color_system, equivalent_srgb)
 
 
-def test_color_point_to_srgb_ignore_correlations(
-    benchmark: BenchmarkFixture,
-    color_points: dict[str, ac.ColorPoint],
-    srgb: ac.ColorSystem,
-    ignore_correlations: None,
-) -> None:
-    assert ignore_correlations is None
-    assert ac.Config.ignore_correlations
-    benchmark(color_points['full'].to_color_system, srgb)
-
-
 def test_color_line_to_srgb_shared_covariance(
     benchmark: BenchmarkFixture,
     color_line_values: npt.NDArray[np.floating],

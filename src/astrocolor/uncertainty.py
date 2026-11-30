@@ -10,11 +10,6 @@ spatial axes. `Uncertainty.covariance_matrix` materializes a full array on
 access; internal code uses `variance`, `covariance_input()` and `propagate()`
 to avoid that allocation.
 
-`Config.ignore_correlations` disables correlation handling: covariance inputs
-are reduced to their diagonal, and operations on an existing full-covariance
-object produce compact results. The flag is read at construction/operation
-time; the stored representation of the source object is not changed.
-
 Covariance validation policy. Construction and `validate()` check the cheap
 invariants: shape, finiteness, symmetry and non-negative diagonal. Full
 positive semidefiniteness is checked only by `principal_axes()`, which already
@@ -34,7 +29,6 @@ from scipy.sparse import csr_matrix, issparse
 
 from .algebra import broadcast_means
 from .auxiliary import COVARIANCE_RTOL
-from .config import Config
 from .errors import (
     AsymmetricCovarianceError,
     InconsistentDerivativeShapeError,
@@ -65,16 +59,6 @@ def _broadcast_to_shape(
     if array.ndim < len(shape):
         array = array.reshape((*array.shape, *((1,) * (len(shape) - array.ndim))))
     return np.broadcast_to(array, shape)
-
-
-def _diagonal_covariance_to_variance(
-    covariance: npt.NDArray[np.floating],
-    data_shape: tuple[int, ...]
-) -> npt.NDArray[np.floating]:
-    """ Extracts the diagonal of a covariance matrix as a variance array. """
-    diagonal = cast(npt.NDArray[np.floating], np.einsum('ii...->i...', covariance))
-    variance = _broadcast_to_shape(np.asarray(diagonal, dtype=np.float64), data_shape)
-    return np.maximum(variance, 0.)
 
 
 def _diagonal_from_variance(
@@ -309,11 +293,6 @@ class Uncertainty:
     representation. Use `from_covariance()` or `from_input()` to replace it.
     Negative variances within a relative roundoff tolerance are stored as zero
     for validated covariance inputs; larger negative variances are rejected.
-
-    When `Config.ignore_correlations` is True, covariance inputs are reduced to
-    their diagonal at construction and operations on a full-covariance object
-    produce compact results. The flag is checked dynamically; the stored
-    representation itself is not changed until it is replaced.
     """
 
     __slots__: tuple[str, ...] = ('_covariance_matrix', '_data_shape', '_variance')
@@ -330,9 +309,6 @@ class Uncertainty:
         data_shape: tuple[int, ...]
     ) -> None:
         """ Stores exactly one of variances or a covariance matrix. """
-        if covariance_matrix is not None and Config.ignore_correlations:
-            variance = _diagonal_covariance_to_variance(covariance_matrix, data_shape)
-            covariance_matrix = None
         if (variance is None) == (covariance_matrix is None):
             raise ValueError('Exactly one of variance and covariance_matrix must be provided')
         self._variance = variance
@@ -397,9 +373,8 @@ class Uncertainty:
         Negative diagonal entries within the roundoff tolerance are treated as
         zero, so the resulting object always has non-negative variances. The
         matrix is checked for shape, finiteness, symmetry and non-negative
-        diagonal, even when `Config.ignore_correlations=True`; it is then
-        reduced to its diagonal. Positive semidefiniteness is checked lazily
-        by `principal_axes()`, because a full eigendecomposition would be too
+        diagonal. Positive semidefiniteness is checked lazily by
+        `principal_axes()`, because a full eigendecomposition would be too
         expensive for every covariance construction.
         """
         covariance = np.array(covariance_matrix, dtype=np.float64)
@@ -419,13 +394,10 @@ class Uncertainty:
         validates it, and returns the corresponding `Uncertainty`.
 
         A shared `(n, n)` covariance is accepted for objects with spatial axes
-        and is stored once. With `Config.ignore_correlations=True`, only its
-        diagonal is retained.
+        and is stored once.
         """
         if isinstance(uncertainty, Uncertainty):
             uncertainty.validate(data_shape, name)
-            if Config.ignore_correlations and uncertainty.is_covariance:
-                return cls.from_variance_unchecked(uncertainty.variance, data_shape)
             return cast(Self, uncertainty)
         array = np.array(uncertainty, dtype=np.float64)
         n = data_shape[0]
@@ -585,8 +557,6 @@ class Uncertainty:
         A compact uncertainty is already diagonal: its eigenvectors are the
         coordinate axes, sorted by variance without calling `eigh`. A shared
         `(n, n)` covariance is decomposed once and broadcast over spatial axes.
-        With `Config.ignore_correlations` enabled, only the diagonal is used,
-        even when a full covariance is stored.
 
         The sign of an eigenvector is arbitrary. Callers that assign meaning to
         the two opposite directions must fix it themselves.
@@ -606,15 +576,14 @@ class Uncertainty:
         for small matrices such as three-channel colors, not for every
         spectral covariance by default.
         """
-        source = self.compact() if Config.ignore_correlations else self
-        if source.is_covariance:
-            covariance = source.covariance_input()
+        if self.is_covariance:
+            covariance = self.covariance_input()
             # The unchecked constructor bypasses `from_covariance()`; validate
             # here so LAPACK never receives a malformed or non-finite matrix.
-            _ = self._validate_covariance(covariance, source.data_shape, name)
-            return _eigh_covariance(covariance, source.data_shape, name)
-        variance = source.variance
-        n = source.spectral_size
+            _ = self._validate_covariance(covariance, self.data_shape, name)
+            return _eigh_covariance(covariance, self.data_shape, name)
+        variance = self.variance
+        n = self.spectral_size
         # `kind='stable'` keeps equal variances in coordinate order, so a
         # diagonal covariance has a reproducible basis.
         order = np.argsort(-variance, axis=0, kind='stable')
@@ -625,20 +594,8 @@ class Uncertainty:
             cast(npt.NDArray[np.floating], eigenvectors),
         )
 
-    def compact(self) -> Self:
-        """
-        Returns a diagonal-only representation when correlations are ignored.
-
-        When the flag is off, the object itself is returned unchanged.
-        """
-        if Config.ignore_correlations and self._covariance_matrix is not None:
-            return self.from_variance_unchecked(self.variance, self._data_shape)
-        return self
-
     def select(self, indices: npt.ArrayLike | slice) -> Self:
         """ Selects spectral points, preserving the uncertainty representation. """
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().select(indices)
         if isinstance(indices, slice):
             indices = np.arange(self.spectral_size)[indices]
         else:
@@ -653,8 +610,6 @@ class Uncertainty:
 
     def index_spatial(self, item: int | slice) -> Self:
         """ Selects the first spatial axis, preserving the representation. """
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().index_spatial(item)
         new_spatial = self._indexed_spatial_shape(item)
         new_shape = (self.spectral_size, *new_spatial)
         if self._variance is not None:
@@ -674,8 +629,6 @@ class Uncertainty:
 
     def reshape_spatial(self, shape: tuple[int, ...]) -> Self:
         """ Reinterprets spatial axes, e.g. for cube flattening. """
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().reshape_spatial(shape)
         new_shape = (self.spectral_size, *shape)
         if self._variance is not None:
             return self.from_variance_unchecked(self._variance.reshape(new_shape), new_shape)
@@ -694,19 +647,18 @@ class Uncertainty:
         Spatial elements are treated as independent because the representation
         does not store spatial covariances, so for `P` elements
         `C_mean = mean_p(C_p) / P`. The spectral representation is preserved:
-        compact variances stay compact and a full covariance stays full. With
-        `Config.ignore_correlations` enabled, the result is always compact.
+        compact variances stay compact and a full covariance stays full.
 
         Raises:
         - `ValueError`: if a spatial axis is empty.
         """
         if not self.spatial_shape:
-            return self.compact()
+            return self
         pixel_count = prod(self.spatial_shape)
         if pixel_count < 1:
             raise ValueError('Cannot average uncertainty over an empty spatial axis')
         new_shape = (self.spectral_size,)
-        if Config.ignore_correlations or self._variance is not None:
+        if self._variance is not None:
             variance = self.variance
             axes = tuple(range(1, variance.ndim))
             averaged = np.mean(variance, axis=axes) / pixel_count
@@ -724,8 +676,6 @@ class Uncertainty:
 
     def pad_spectral(self, *, left: bool) -> Self:
         """ Adds one uncorrelated spectral point with zero variance. """
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().pad_spectral(left=left)
         n = self.spectral_size
         new_shape = (n + 1, *self.spatial_shape)
         if self._variance is not None:
@@ -745,8 +695,6 @@ class Uncertainty:
 
     def downscale_spatial(self, pixels_limit: int) -> Self:
         """ Decimates spatial axes in the same way as `spatial_downscaling()`. """
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().downscale_spatial(pixels_limit)
         if len(self.spatial_shape) != 2:
             return self
         x, y = self.spatial_shape
@@ -767,8 +715,6 @@ class Uncertainty:
         """ Repeats every spatial axis, matching `np.repeat`-style upscaling. """
         if times < 1:
             raise ValueError(f'Repeat count must be positive, not {times}')
-        if Config.ignore_correlations and self.is_covariance:
-            return self.compact().repeat_spatial(times)
         new_shape = (self.spectral_size, *(dim * times for dim in self.spatial_shape))
         if self._variance is not None:
             variance = self._variance
@@ -789,9 +735,7 @@ class Uncertainty:
 
         The compact representation stays compact when the operator only scales
         or permutes spectral points (one non-zero per output row). Otherwise the
-        result is a full covariance matrix. With `Config.ignore_correlations`
-        enabled, only the resulting diagonal variance is computed and the
-        result always stays compact.
+        result is a full covariance matrix.
 
         Sparse operators are applied without densifying them, which keeps
         dense-grid spectral binning at O(n + m) memory.
@@ -805,10 +749,7 @@ class Uncertainty:
         # result is validated explicitly.
         covariance = self._covariance_matrix
         needs_post_check = issparse(matrix) or (
-            not Config.ignore_correlations
-            and self._variance is None
-            and covariance is not None
-            and covariance.ndim > 2
+            covariance is not None and covariance.ndim > 2
         )
         if needs_post_check:
             with np.errstate(over='ignore', invalid='ignore'):
@@ -838,11 +779,6 @@ class Uncertainty:
             )
         output_size = cast(int, matrix.shape[0])
         new_shape = (output_size, *self.spatial_shape)
-        if Config.ignore_correlations:
-            n = self.spectral_size
-            flattened = self.variance.reshape(n, -1)
-            propagated = cast(npt.NDArray[np.floating], matrix**2 @ flattened)
-            return self.from_variance_unchecked(propagated.reshape(new_shape), new_shape)
         if self._variance is not None:
             diagonal = self._diagonal_operator(matrix)
             if diagonal is not None:
@@ -892,7 +828,7 @@ class Uncertainty:
         # scale it by a diagonal Jacobian.
         try:
             with np.errstate(invalid='raise', over='raise'):
-                if self._variance is not None or Config.ignore_correlations:
+                if self._variance is not None:
                     variance = self.variance * slope**2
                     return self.from_variance_unchecked(variance, self._data_shape)
                 covariance = cast(npt.NDArray[np.floating], self._covariance_matrix)
@@ -937,7 +873,7 @@ class Uncertainty:
         # large variance or covariance; raise instead of returning `inf`.
         try:
             with np.errstate(invalid='raise', over='raise'):
-                if self._variance is not None or Config.ignore_correlations:
+                if self._variance is not None:
                     return self.from_variance_unchecked(
                         self.variance * squared, self._data_shape
                     )
@@ -958,13 +894,6 @@ class Uncertainty:
             )
         output_size = matrix.shape[0]
         new_shape = (output_size, *self.spatial_shape)
-        if Config.ignore_correlations:
-            n = self.spectral_size
-            flattened = self.variance.reshape(n, -1)
-            propagated = matrix.multiply(matrix) @ flattened
-            return self.from_variance_unchecked(
-                np.asarray(propagated).reshape(new_shape), new_shape
-            )
         if self._variance is not None:
             diagonal = self._sparse_diagonal_operator(matrix)
             if diagonal is not None:
@@ -1097,16 +1026,14 @@ class Uncertainty:
     ) -> npt.NDArray[np.floating]:
         """
         Variance of `sum(weights * x) * step`, without materializing the full
-        covariance for the compact representation. With
-        `Config.ignore_correlations` enabled, only the diagonal is used even if
-        the object stores a full matrix.
+        covariance for the compact representation.
         """
         weights = np.asarray(weights, dtype=np.float64)
         if weights.shape != (self.spectral_size,):
             raise ValueError(
                 f'Integration weights shape {weights.shape} does not match the spectral size {self.spectral_size}'
             )
-        if Config.ignore_correlations or self._variance is not None:
+        if self._variance is not None:
             squared = weights.reshape((-1, *((1,) * len(self.spatial_shape))))**2
             variance = cast(npt.NDArray[np.floating], np.sum(squared * self.variance, axis=0))
         else:
@@ -1159,7 +1086,7 @@ def _combine(
     # Perf: diagonal path never materializes an n x n matrix. At N=121,
     # addition takes 0.020 ms vs 0.294 ms with full covariance; at N=5000,
     # storage is 40 KB vs 200 MB (5000x).
-    if Config.ignore_correlations or (
+    if (
         (uncertainty_x is None or not uncertainty_x.is_covariance)
         and (uncertainty_y is None or not uncertainty_y.is_covariance)
     ):

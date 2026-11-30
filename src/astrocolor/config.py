@@ -2,8 +2,8 @@
 Global settings for paths, network access, SVO endpoints and uncertainty handling.
 
 `Config` controls filter lookup locations, SVO FPS downloads, catalog refresh
-frequency, cube batching and whether correlations or cube uncertainties are
-processed. Use `Config.override()` for temporary changes.
+frequency, cube batching and whether cube uncertainties are processed. Use
+`Config.override()` for temporary changes.
 """
 
 import os
@@ -26,12 +26,6 @@ class Config:
     # Performance is prioritized for image processing through (photo)spectral cubes,
     # and uncertainty processing is disabled by default.
     ignore_uncertainty_for_cubes: bool = True
-
-    # Ignore correlations between spectral points. Covariance matrices are
-    # reduced to their diagonal, and operations on existing objects produce
-    # compact results without modifying the stored representation.
-    # Explicit covariance_matrix access still materializes the matrix.
-    ignore_correlations: bool = False
 
     # Fetch filters from Spanish Virtual Observatory Filter Profile Service (SVO FPS)
     # https://svo2.cab.inta-csic.es/svo/theory/fps3/fps.php
