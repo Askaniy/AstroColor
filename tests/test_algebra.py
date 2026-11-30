@@ -852,7 +852,7 @@ class TestCovariance:
         expected_quotient_diag = (std_x / y)**2 + (x * std_y / y**2)**2
         np.testing.assert_allclose(quotient.standard_deviation**2, expected_quotient_diag)
 
-    def test_single_filter_photometry_error_is_scalar_and_convolved(self):
+    def test_single_filter_photometry_error_is_scalar_std_and_convolved(self):
         nm = np.arange(500, 601, 5)
         cov = np.diag(np.full(nm.size, 0.01))
         spectrum = ac.Spectrum(nm, np.arange(1., nm.size + 1.), cov)
@@ -860,12 +860,12 @@ class TestCovariance:
         _, error = ac.get_photometry(spectrum, bandpass)
         target = ac.get_spectrometry(spectrum, bandpass.wavelength_nm, clip=True)
         assert isinstance(target.covariance_matrix, np.ndarray)
-        expected = target.nm_step**2 * cast(npt.NDArray[np.floating], np.einsum(
+        expected_variance = target.nm_step**2 * cast(npt.NDArray[np.floating], np.einsum(
             'i,ij,j->', bandpass.spectral_dist, target.covariance_matrix, bandpass.spectral_dist
         ))
         assert error is not None
         assert np.ndim(error) == 0
-        np.testing.assert_allclose(error, expected)
+        np.testing.assert_allclose(error**2, expected_variance)
 
     def test_filter_set_photometry_keeps_spatial_covariance(self, ubv_filterset: ac.FilterSet):
         nm = ubv_filterset.wavelength_nm
@@ -991,14 +991,14 @@ class TestCovarianceHandling:
 
         target = ac.get_spectrometry(obj, bandpass.wavelength_nm, clip=True)
         assert target.covariance_matrix is not None
-        expected = cast(float, target.nm_step**2 * np.einsum(
+        expected_variance = cast(float, target.nm_step**2 * np.einsum(
             'i,ij,j->',
             bandpass.spectral_dist,
             target.covariance_matrix,
             bandpass.spectral_dist,
         ))
         assert error is not None
-        np.testing.assert_allclose(float(error), expected)
+        np.testing.assert_allclose(float(error)**2, expected_variance)
 
     def test_constructor_interpolates_full_covariance(self):
         nm = np.array([500., 512., 524., 536., 548., 560., 572., 584., 596.])

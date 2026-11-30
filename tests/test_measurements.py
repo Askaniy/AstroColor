@@ -139,6 +139,19 @@ class TestGetPhotometry:
             rtol=0.001,
         )
 
+    def test_single_filter_std_matches_filter_set_std(
+        self, v_filter: ac.Filter, ubv_filterset: ac.FilterSet
+    ):
+        photospectrum = ac.Photospectrum(
+            ubv_filterset, [1., 2., 3.], [0.1, 0.2, 0.3]
+        )
+        _, single_std = ac.get_photometry(photospectrum, v_filter)
+        filter_set = ac.FilterSet.from_filters([v_filter])
+        raw_std = ac.get_photometry(photospectrum, filter_set).standard_deviation
+        assert single_std is not None
+        assert raw_std is not None
+        np.testing.assert_allclose(np.array([single_std]), raw_std)
+
     def test_vega_system_zero_points(
         self,
         v_filter: ac.Filter,
@@ -217,9 +230,9 @@ class TestScaleToMatchValue:
         )
         assert variance == pytest.approx(0., abs=1e-15)
         # Absolute brightness at the constraining filter keeps the requested error.
-        _, photometric_variance = ac.get_photometry(scaled, v_filter)
-        assert photometric_variance is not None
-        assert photometric_variance == pytest.approx(0.05**2, rel=1e-6)
+        _, photometric_std = ac.get_photometry(scaled, v_filter)
+        assert photometric_std is not None
+        assert photometric_std == pytest.approx(0.05, rel=1e-6)
 
     def test_negative_requested_std_is_rejected(self, v_filter: ac.Filter):
         spectrum = ac.Spectrum(v_filter.wavelength_nm, np.ones(v_filter.wavelength_nm.size))

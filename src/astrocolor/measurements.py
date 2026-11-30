@@ -1,7 +1,8 @@
 """
 Synthetic photometry, spectrometry and photometric scaling.
 
-`get_photometry()` integrates (photo)spectral data through filters,
+`get_photometry()` integrates (photo)spectral data through filters and returns
+a value with its 1σ uncertainty (or a photospectral object for a filter set),
 `get_spectrometry()` reconstructs or resamples spectra, and
 `scale_to_match_value()` applies a brightness constraint at a filter or
 wavelength.
@@ -444,9 +445,11 @@ def get_photometry(
     Implementation of convolution between a (photo)spectral object and a filter or a filter set.
     Ignores the uncertainty of filter profiles.
 
-    With a single `Filter`, returns a `(value, error)` pair: scalars for 1D data,
-    arrays over the spatial axes for sets and cubes. With a `FilterSet`, returns
-    the corresponding `PhotospectralObject`.
+    With a single `Filter`, returns a `(value, standard_deviation)` pair: scalars
+    for 1D data, arrays over the spatial axes for sets and cubes. The second
+    item is the 1σ uncertainty, in the same units as the value, or `None` when
+    the input has no uncertainty. With a `FilterSet`, returns the corresponding
+    `PhotospectralObject`, whose `standard_deviation` has the same meaning.
 
     When the source data do not cover a band, the missing part is extrapolated
     before integration. The `overlap` policy controls whether that is reported:
@@ -462,6 +465,11 @@ def get_photometry(
     - target: (Photo)spectral data to measure.
     - bandpass: Filter or filter set to integrate through.
     - overlap: Reaction to a band that is not fully covered by `target`.
+
+    Returns:
+    - `(value, standard_deviation)` for a single `Filter`; the second item is
+      `None` when the target has no uncertainty.
+    - A `PhotospectralObject` for a `FilterSet`.
     """
     _validate_overlap(overlap)
     if isinstance(target, PhotospectralObject) and isinstance(bandpass, FilterSet) and target.filter_set == bandpass:
@@ -492,10 +500,14 @@ def get_photometry(
             value = float(value_array) if value_array.ndim == 0 else value_array
             error = None
             if uncertainty is not None:
-                error = cast(
-                    float | npt.NDArray[np.floating],
+                variance = np.asarray(
                     uncertainty.integrate(bandpass.spectral_dist, target.nm_step),
+                    dtype=np.float64,
                 )
+                # `Uncertainty.integrate()` returns variance; the public result
+                # is 1σ. Projected variances can be slightly negative after
+                # roundoff, like diagonal variances, so clamp them to zero.
+                error = np.sqrt(np.maximum(variance, 0.))
                 if np.ndim(error) == 0:
                     error = float(error)
             return value, error

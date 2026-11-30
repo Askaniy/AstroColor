@@ -422,8 +422,8 @@ class TestAlbedo:
         assert spherical is not None
         assert spherical.uncertainty is not None
         assert spherical.uncertainty.is_covariance
-        _, variance = ac.get_photometry(spherical, sun)
-        assert variance == pytest.approx(0.01**2)
+        _, standard_deviation = ac.get_photometry(spherical, sun)
+        assert standard_deviation == pytest.approx(0.01)
 
     def test_bond_albedo_with_photospectrum(self):
         obj = ac.CelestialObject(
