@@ -4,8 +4,8 @@ build-backend = "uv_build"
 
 [project]
 name = "astrocolor"
-version = "0.1.0-beta3"
-description = "General-purpose photometric conversions, image processing and color calculation"
+version = "0.1.0"
+description = "Synthetic photometry, spectral reconstruction and true-color imaging for astronomy"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE.txt"]
@@ -44,7 +44,7 @@ dev = [
 
 [tool.ruff]
 target-version = "py312"
-exclude = [".uv-cache", "dev", "temp"]
+exclude = [".uv-cache", "temp"]
 
 [tool.basedpyright]
 reportImportCycles = false

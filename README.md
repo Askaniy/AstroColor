@@ -1,12 +1,12 @@
 # AstroColor
 
-AstroColor is a Python library for astronomical data analysis: it performs synthetic photometry, converts between photometric systems, reconstructs spectra from broadband measurements, and propagates uncertainties. It also computes colors and true-color images from spectral data.
+AstroColor is a Python library for astronomical data analysis: it performs synthetic photometry, converts between photometric systems, reconstructs spectra from broadband measurements, and propagates uncertainties. It also computes colors and renders true-color images from spectral data.
 
 > **Beta:** the public API may change before 1.0. Requires Python 3.12+.
 
 ## Highlights
 
-- synthetic photometry with bundled filters and the SVO Filter Profile Service;
+- synthetic photometry with filters from the SVO Filter Profile Service;
 - Tikhonov spectral reconstruction with smoothness and nonnegativity constraints, suited to continuum-dominated spectra of planets, moons and small bodies;
 - a common 1D/2D/3D object model for spectra, filter sets and color images;
 - uncertainty propagation through measurements, scaling and color rendering;
@@ -34,7 +34,7 @@ import astrocolor as ac
 
 spectrum = ac.Spectrum([400, 500, 600, 700], [1, 2, 3, 4])  # wavelength_nm, spectral_dist
 bessell_V = ac.Filter.get('Generic/Bessell.V')
-flux, flux_err = ac.get_photometry(spectrum, bessell_V)
+flux, flux_std = ac.get_photometry(spectrum, bessell_V)
 
 bessell_BVR = ac.FilterSet.get('Generic/Bessell.B', 'Generic/Bessell.V', 'Generic/Bessell.R')
 photospectrum_BVR = ac.Photospectrum(filter_set=bessell_BVR, spectral_dist=[1, 2, 3])
@@ -45,7 +45,7 @@ photospectrum_gr = ac.get_photometry(photospectrum_BVR, sloan_gr)
 reconstructed = ac.get_spectrometry(photospectrum_BVR, requested_wavelengths=[400, 700])
 ```
 
-Photometry-to-photometry reconstructs an intermediate spectrum; `get_spectrometry()` makes the reconstruction explicit. Out-of-range spectral measurements warn by default — use `overlap='error'` to fail or `overlap='extrapolate'` to silence the warning.
+Photometry-to-photometry reconstructs an intermediate spectrum; `get_spectrometry()` makes the reconstruction explicit. Out-of-range spectral measurements warn by default: use `overlap='error'` to fail or `overlap='extrapolate'` to silence the warning.
 
 End-to-end true-color estimation with uncertainty:
 
@@ -58,7 +58,7 @@ hyperion = ac.CelestialObject(
     is_reflecting_sunlight=True,
 )
 photometry, _ = hyperion.get_spectral_data()
-rgb, rgb_std = ac.get_color(photometry).render()
+rgb, rgb_err = ac.get_color(photometry).render()
 ```
 
 ## Core model
@@ -109,11 +109,11 @@ mercury = ac.CelestialObject(
 geometric, estimated = mercury.get_spectral_data('geometric')
 ```
 
-Phase-function models (`HG`, `HG1G2`, exponentials, Hapke, phase coefficient) live in `ac.photometric_models`; pass one through `phase_function` by name.
+Phase-function models (`HG`, `HG1G2`, `Exponentials`, `Hapke`, `PhaseCoefficient`) live in `ac.photometric_models`; pass one through `phase_function` by name.
 
 ## Color output
 
-For visualization and true-color rendering, `get_color()` returns linear sRGB with an Illuminant E white point by default and returns the matching `ColorPoint`, `ColorLine` or `ColorImage`. `render()` applies a `DisplaySettings` preset (color system, transfer function, brightness normalization, scale) and returns `(values, uncertainty)`; `to_html()` returns a CSS color.
+For visualization and true-color rendering, `get_color()` returns linear sRGB with an Illuminant E white point by default and returns the matching `ColorPoint`, `ColorLine` or `ColorImage`. `render()` applies a `DisplaySettings` preset (color system, transfer function, brightness normalization, scale) and returns `(values, uncertainty)`; `to_html()` returns a color as a hexadecimal string.
 
 ```py
 color = ac.get_color(ac.get_standard_spectrum('Sun'))
