@@ -25,7 +25,6 @@ dependencies = [
     "certifi>=2026.10.23",
     "numpy>=2.5.4",
     "scipy>=1.18.1",
-    "scipy-stubs>=1.18.1.1",
 ]
 
 [project.urls]
@@ -40,6 +39,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-benchmark>=5.3.1",
     "ruff>=0.17.6",
+    "scipy-stubs>=1.18.1.1",
 ]
 
 [tool.ruff]
