@@ -35,7 +35,7 @@ from .color_standards import (
     ColorSystem,
     apply_color_matrix,
     default_color_system,
-    xyz_cmf,
+    get_xyz_cmf,
     xyz_color_system,
 )
 from .config import Config
@@ -249,7 +249,7 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
     @classmethod
     def from_spectral_data(cls, data: DimensionallyCorrectType) -> Self:
         """ Convolves a (photo)spectral object with the CIE 1931 XYZ color matching functions """
-        photometry = get_photometry(data, xyz_cmf)
+        photometry = get_photometry(data, get_xyz_cmf())
         return cls(
             photometry.spectral_dist,
             photometry.uncertainty,

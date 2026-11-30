@@ -6,6 +6,8 @@ specialized model families (`physical_models`, `photometric_models`) and
 `transfer_functions` are available as submodules.
 """
 
+from typing import TYPE_CHECKING
+
 from . import photometric_models, physical_models, transfer_functions
 from .celestial_objects import CelestialObject
 from .color_objects import (
@@ -23,8 +25,6 @@ from .color_standards import (
     ColorSystem,
     WhitePoint,
     default_color_system,
-    visible_range,
-    xyz_cmf,
     xyz_color_system,
 )
 from .config import Config
@@ -36,6 +36,9 @@ from .spectral_objects import SpectralCube, SpectralSet, Spectrum
 from .spectral_reconstruction import reconstruct_from_photometry
 from .standard_spectra import get_standard_spectrum
 from .uncertainty import Uncertainty
+
+if TYPE_CHECKING:
+    from .color_standards import visible_range, xyz_cmf
 
 # API namespace
 __all__ = (
@@ -77,3 +80,14 @@ __all__ = (
     'xyz_cmf',
     'xyz_color_system',
 )
+
+
+def __getattr__(name: str) -> object:
+    """ Resolves the public CIE data attributes on first access. """
+    if name == 'visible_range':
+        from .color_standards import visible_range
+        return visible_range
+    if name == 'xyz_cmf':
+        from .color_standards import xyz_cmf
+        return xyz_cmf
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -163,6 +163,37 @@ class TestColorSystemTransferFunctions:
         np.testing.assert_allclose(ac.xyz_color_system.decode(values), values)
 
 
+class TestColorSystemMatrices:
+    """ Lazy matrix construction and caching. """
+
+    def test_matrices_are_computed_on_first_access(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        calls: list[tuple[int, ...]] = []
+        original_inv = np.linalg.inv
+
+        def tracking_inv(
+            matrix: npt.NDArray[np.floating],
+        ) -> npt.NDArray[np.floating]:
+            calls.append(matrix.shape)
+            return original_inv(matrix)
+
+        monkeypatch.setattr(np.linalg, 'inv', tracking_inv)
+
+        system = ac.ColorSystem('sRGB', 'Illuminant E')
+        assert calls == []
+        matrix = system.matrix
+        assert calls == [(3, 3)]
+        assert system.matrix is matrix
+        assert system.inv_matrix is system.inv_matrix
+        assert calls == [(3, 3)]
+
+    def test_cmf_data_attributes_are_cached(self):
+        assert ac.xyz_cmf is ac.xyz_cmf
+        assert ac.visible_range is ac.xyz_cmf.wavelength_nm
+
+
 class TestColorSystemEquality:
     """ Structural equality and no-op conversions. """
 

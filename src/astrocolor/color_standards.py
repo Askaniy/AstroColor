@@ -9,7 +9,9 @@ The module is organized in two layers:
   themselves live in the lightweight `transfer_functions` module.
 - `ColorSystem` is the runtime object. It resolves a `ColorSpace` (by name or
   directly), optionally applies Bradford chromatic adaptation to another white
-  point, and computes and stores the resulting RGB <-> XYZ matrices.
+  point, and computes and stores the resulting RGB <-> XYZ matrices. The CMF
+  data and the matrices are resolved on first use, so importing the package
+  does not read filter files or run linear algebra.
 
 Standard white points and color spaces are exposed through the `WHITE_POINTS_BY_NAME`,
 `COLOR_SPACES` and `ColorSystem.supported_*` registries. These registries are
@@ -23,7 +25,8 @@ caller explicitly marks values as gamma-corrected.
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Self, TypeVar, cast, override
+from functools import cache, cached_property
+from typing import TYPE_CHECKING, ClassVar, Self, TypeVar, cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -48,8 +51,32 @@ _StandardType = TypeVar('_StandardType')
 # CIE 1931 XYZ color matching functions, 2-deg
 # https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer
 # http://www.cvrl.org/cie.htm
-xyz_cmf = FilterSet.get('CIE/1931_2deg.x', 'CIE/1931_2deg.y', 'CIE/1931_2deg.z')
-visible_range = xyz_cmf.wavelength_nm # original CMF definition range is 360-830 nm
+
+
+@cache
+def get_xyz_cmf() -> FilterSet:
+    """ Returns the bundled CIE 1931 2-degree color matching functions. """
+    return FilterSet.get('CIE/1931_2deg.x', 'CIE/1931_2deg.y', 'CIE/1931_2deg.z')
+
+
+def _get_visible_range() -> npt.NDArray[np.integer]:
+    """ Returns the CMF wavelength grid, 355-835 nm. """
+    return get_xyz_cmf().wavelength_nm
+
+
+def __getattr__(name: str) -> object:
+    """ Resolves the public CMF data attributes on first access. """
+    if name == 'xyz_cmf':
+        return get_xyz_cmf()
+    if name == 'visible_range':
+        return _get_visible_range()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+if TYPE_CHECKING:
+    xyz_cmf: FilterSet
+    visible_range: npt.NDArray[np.integer]
+
 
 # There are CMFs transformed from the CIE (2006) LMS functions, 2-deg
 # (https://cie.co.at/datatable/cie-2006-lms-cone-fundamentals-2-field-size-terms-energy)
@@ -156,7 +183,7 @@ class ColorSpace:
 def chromaticity_of_spectrum(spectrum: Spectrum) -> Chromaticity:
     """ Returns the CIE xy chromaticity of a spectrum. """
     xyz = np.asarray(
-        get_photometry(spectrum, xyz_cmf).spectral_dist,
+        get_photometry(spectrum, get_xyz_cmf()).spectral_dist,
         dtype=np.float64,
     )
     total = cast(float, xyz.sum())
@@ -374,11 +401,12 @@ def apply_color_matrix(
 
 class ColorSystem:
     """
-    Builds and stores the RGB <-> XYZ transformation matrices for a color
-    space, optionally adapted to another white point.
+    Builds the RGB <-> XYZ transformation matrices for a color space,
+    optionally adapted to another white point.
 
     The static color space metadata lives in `ColorSpace`, `WhitePoint` and
     `Chromaticity` instances; this class only computes and applies transforms.
+    The matrices are computed on first access and then cached.
     The implementation is based on
     http://brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html,
     http://www.brucelindbloom.com/Eqn_ChromAdapt.html,
@@ -401,11 +429,19 @@ class ColorSystem:
         `ColorSpace` instance. `adaptation_white_point` can likewise be a name
         from `supported_white_points`, a custom `WhitePoint`, or `None` for no
         chromatic adaptation. Passing objects directly requires no registration.
+        The matrices are computed lazily, on first access.
         """
         self.color_space: ColorSpace = self._resolve_color_space(color_space)
         self.adaptation_white_point: WhitePoint | None = (
             self._resolve_white_point(adaptation_white_point)
         )
+        # The matrices are computed on first use; see `_matrices`.
+
+    @cached_property
+    def _matrices(
+        self,
+    ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]]:
+        """ Computes and caches the RGB <-> XYZ transformation matrices. """
         # Reading chromaticity coordinates of the primary colors
         matrix_M = np.array([
             (primary.x, primary.y)
@@ -425,9 +461,9 @@ class ColorSystem:
         # Calculating the scaling vector
         vector_S = cast(npt.NDArray[np.floating], matrix_M_inv.dot(vector_WPi))
         # RGB -> XYZ transformation matrix
-        self.matrix: npt.NDArray[np.floating] = matrix_M * vector_S[np.newaxis, :]
+        matrix = matrix_M * vector_S[np.newaxis, :]
         # XYZ -> RGB transformation matrix
-        self.inv_matrix: npt.NDArray[np.floating] = matrix_M_inv / vector_S[:, np.newaxis]
+        inv_matrix = matrix_M_inv / vector_S[:, np.newaxis]
         # Optional chromatic adaptation
         if (
             self.adaptation_white_point is not None
@@ -439,11 +475,19 @@ class ColorSystem:
             # Applying the chromatic adaptation.
             # The adaptation matrix is B^-1 @ diag(1/a) @ B,
             # and its inverse is B^-1 @ diag(a) @ B.
-            self.matrix = matrix_B_inv @ (matrix_B / vector_A[:, np.newaxis]) @ self.matrix
-            self.inv_matrix = self.inv_matrix @ matrix_B_inv @ (matrix_B * vector_A[:, np.newaxis])
-        # The matrices are used transposed
-        #self.matrix = self.matrix.T
-        #self.inv_matrix = self.inv_matrix.T
+            matrix = matrix_B_inv @ (matrix_B / vector_A[:, np.newaxis]) @ matrix
+            inv_matrix = inv_matrix @ matrix_B_inv @ (matrix_B * vector_A[:, np.newaxis])
+        return matrix, inv_matrix
+
+    @property
+    def matrix(self) -> npt.NDArray[np.floating]:
+        """ RGB -> XYZ transformation matrix, computed on first use. """
+        return self._matrices[0]
+
+    @property
+    def inv_matrix(self) -> npt.NDArray[np.floating]:
+        """ XYZ -> RGB transformation matrix, computed on first use. """
+        return self._matrices[1]
 
     @property
     def color_space_name(self) -> str:

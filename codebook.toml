@@ -123,6 +123,7 @@ words = [
     "kms",
     "linalg",
     "linearization",
+    "loadtxt",
     "longward",
     "lookups",
     "lyr",

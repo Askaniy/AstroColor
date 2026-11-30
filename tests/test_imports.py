@@ -31,19 +31,38 @@ def test_star_import_exposes_modules_but_not_model_classes():
     assert 'TransferFunction' not in namespace
 
 
-def test_fresh_import_imports_modules_and_keeps_standard_spectra_lazy():
+def test_lazy_color_data_is_importable():
+    from astrocolor import visible_range, xyz_cmf
+
+    assert visible_range is xyz_cmf.wavelength_nm
+
+
+def test_fresh_import_imports_modules_without_reading_data_or_computing_matrices():
     code = """
 from pathlib import Path
 import numpy as np
 
 loaded = []
 original_load = np.load
+original_loadtxt = np.loadtxt
+inversions = []
+original_inv = np.linalg.inv
 
 def tracking_load(file, *args, **kwargs):
     loaded.append(Path(str(file)).name)
     return original_load(file, *args, **kwargs)
 
+def tracking_loadtxt(file, *args, **kwargs):
+    loaded.append(Path(str(file)).name)
+    return original_loadtxt(file, *args, **kwargs)
+
+def tracking_inv(matrix):
+    inversions.append(matrix.shape)
+    return original_inv(matrix)
+
 np.load = tracking_load
+np.loadtxt = tracking_loadtxt
+np.linalg.inv = tracking_inv
 
 import astrocolor
 import astrocolor.measurements
@@ -52,16 +71,39 @@ import astrocolor.spectral_reconstruction
 import astrocolor.transfer_functions
 
 standard_files = {'Sun_CALSPEC.npz', 'Sun_TSIS-1_HSRS.npz', 'Vega_CALSPEC.npz'}
+cmf_files = {'1931_2deg.x.txt', '1931_2deg.y.txt', '1931_2deg.z.txt'}
 assert not standard_files.intersection(loaded), loaded
+assert not cmf_files.intersection(loaded), loaded
+assert not inversions, inversions
 
+# The CMF is loaded only when the public data attributes are used.
+assert astrocolor.xyz_cmf is astrocolor.xyz_cmf
+assert cmf_files <= set(loaded), loaded
+assert astrocolor.visible_range is astrocolor.xyz_cmf.wavelength_nm
+assert not inversions, inversions
+
+# The white-point registry stays lazy; deriving Sun needs the CMF and the
+# bundled spectrum, but must not compute color matrices.
 supported = astrocolor.ColorSystem.supported_white_points
 assert 'Sun' in supported
 assert 'Vega' in supported
 assert 'Illuminant E' in supported
 assert not standard_files.intersection(loaded), loaded
-
 supported['Sun']
 assert 'Sun_TSIS-1_HSRS.npz' in loaded, loaded
+assert not inversions, inversions
+
+# Color systems are cheap until their matrices are actually needed.
+assert astrocolor.default_color_system is not None
+assert astrocolor.xyz_color_system is not None
+assert not inversions, inversions
+default_matrix = astrocolor.default_color_system.matrix
+assert inversions, inversions
+assert default_matrix is astrocolor.default_color_system.matrix
+assert astrocolor.default_color_system.inv_matrix is astrocolor.default_color_system.inv_matrix
+inversion_count = len(inversions)
+assert astrocolor.xyz_color_system.inv_matrix is astrocolor.xyz_color_system.inv_matrix
+assert len(inversions) == inversion_count + 1
 """
     result = subprocess.run(
         [sys.executable, '-c', code],
