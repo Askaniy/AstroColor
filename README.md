@@ -129,9 +129,10 @@ html = color.to_html()  # '#ecfeff'
 uv sync --dev
 uv run pytest
 uv run basedpyright src/astrocolor tests benchmarks
+uv run ruff check src/astrocolor tests benchmarks
 ```
 
-Benchmarks: `uv run pytest benchmarks --benchmark-only`. CI runs the tests and type check on Python 3.12–3.14.
+Benchmarks: `uv run pytest benchmarks --benchmark-only`. CI runs the tests, type check and lint on Python 3.12–3.14.
 
 ## License
 
