@@ -22,7 +22,6 @@ from .auxiliary import (
     is_diagonal,
     spectral_binning,
     spectral_binning_operator,
-    spectral_downscaling,
     stretch,
 )
 from .config import Config
@@ -307,24 +306,16 @@ class SpectralObject(SpectralAxisObject):
                             * quadratic[np.newaxis, np.newaxis, ...],
                         )
                         uncertainty_obj = Uncertainty.from_covariance(covariance, sd.shape)
-                elif diff.max() < nm_step:
-                    # Option 3: dense spectral grid -> flux-conserving binning cumulative-integral (CDF) method
+                else:
+                    # Option 3: dense grid, with or without gaps, is
+                    # flux-conserving binning. The same operator is used for
+                    # values and covariance, so gaps are bridged by the
+                    # piecewise-linear interpolant and correlations survive
+                    # resampling.
                     if uncertainty_obj is not None:
                         operator = spectral_binning_operator(nm, nm_uniform, nm_step, diff)
                         uncertainty_obj = uncertainty_obj.propagate(operator)
                     sd, _ = spectral_binning(nm, sd, None, nm_uniform, nm_step, diff)
-                else:
-                    # Option 4: dense spectral grid with gaps -> convolution with variable core
-                    std_values = None
-                    if uncertainty_obj is not None:
-                        if uncertainty_obj.is_covariance:
-                            erasing_correlations_warning(name)
-                        std_values = uncertainty_obj.standard_deviation
-                    sd, std_values = spectral_downscaling(nm, sd, std_values, nm_uniform, nm_step)
-                    uncertainty_obj = (
-                        None if std_values is None
-                        else Uncertainty.from_standard_deviation(std_values, sd.shape, name)
-                    )
             self.wavelength_nm = nm_uniform
             self.spectral_dist = sd
             self.uncertainty = uncertainty_obj

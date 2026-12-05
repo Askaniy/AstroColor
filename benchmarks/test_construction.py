@@ -64,6 +64,24 @@ def nm_covariance_cluster() -> npt.NDArray[np.floating]:
 
 
 @pytest.fixture(scope='session')
+def nm_gapped() -> npt.NDArray[np.floating]:
+    """ A dense grid split by one wide gap: the conservative binning path. """
+    left = np.arange(400., 550., 0.01)
+    right = np.arange(600., 750., 0.01)
+    return np.concatenate((left, right))
+
+
+@pytest.fixture(scope='session')
+def gapped_values(nm_gapped: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return (nm_gapped / 500.) ** -4
+
+
+@pytest.fixture(scope='session')
+def gapped_std(nm_gapped: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return np.full(nm_gapped.size, 0.01)
+
+
+@pytest.fixture(scope='session')
 def covariance_cluster_values(
     nm_covariance_cluster: npt.NDArray[np.floating],
 ) -> npt.NDArray[np.floating]:
@@ -169,6 +187,23 @@ def test_spectral_cube_construction_from_clustered_grid(
     clustered_cube: npt.NDArray[np.floating],
 ) -> None:
     benchmark(ac.SpectralCube, nm_clustered, clustered_cube)
+
+
+def test_spectrum_construction_from_gapped_grid(
+    benchmark: BenchmarkFixture,
+    nm_gapped: npt.NDArray[np.floating],
+    gapped_values: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.Spectrum, nm_gapped, gapped_values)
+
+
+def test_spectrum_construction_from_gapped_grid_with_uncertainty(
+    benchmark: BenchmarkFixture,
+    nm_gapped: npt.NDArray[np.floating],
+    gapped_values: npt.NDArray[np.floating],
+    gapped_std: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.Spectrum, nm_gapped, gapped_values, gapped_std)
 
 
 def test_spectral_cube_construction(

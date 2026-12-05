@@ -1048,12 +1048,58 @@ class TestCovarianceHandling:
         assert covariance is not None
         np.testing.assert_allclose(covariance, expected)
 
-    def test_constructor_still_warns_for_spectral_downscaling(self):
+    def test_constructor_bins_full_covariance_across_gaps(self):
         nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
         covariance = correlated_covariance(nm.size)
-        with pytest.warns(ErasingCorrelationsWarning):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ErasingCorrelationsWarning)
             obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
-        assert obj.covariance_matrix is not None
+
+        operator = spectral_binning_matrix(
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+        )
+        expected = propagate_covariance(covariance, operator)
+        actual = obj.covariance_matrix
+        assert actual is not None
+        np.testing.assert_allclose(actual, expected)
+        assert np.any(np.abs(actual - np.diag(np.diag(actual))) > 1e-12)
+
+    def test_constructor_bins_spatial_covariance_across_gaps(self):
+        nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
+        values = np.repeat(np.ones(nm.size)[:, np.newaxis], 2, axis=1)
+        covariance = correlated_covariance(nm.size, spatial_shape=(2,))
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ErasingCorrelationsWarning)
+            obj = ac.SpectralSet(nm, values, covariance)
+
+        operator = spectral_binning_matrix(
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+        )
+        expected = propagate_covariance(covariance, operator)
+        actual = obj.covariance_matrix
+        assert actual is not None
+        assert actual.shape == (obj.spectral_size, obj.spectral_size, 2)
+        np.testing.assert_allclose(actual, expected)
+
+    def test_constructor_bins_cube_covariance_across_gaps(self):
+        nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
+        values = np.ones((nm.size, 2, 2))
+        covariance = correlated_covariance(nm.size, spatial_shape=(2, 2))
+        with (
+            Config.override(ignore_uncertainty_for_cubes=False),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter('error', ErasingCorrelationsWarning)
+            obj = ac.SpectralCube(nm, values, covariance)
+
+        operator = spectral_binning_matrix(
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+        )
+        expected = propagate_covariance(covariance, operator)
+        actual = obj.covariance_matrix
+        assert actual is not None
+        assert actual.shape == (obj.spectral_size, obj.spectral_size, 2, 2)
+        np.testing.assert_allclose(actual, expected)
 
     def test_emission_spectrum_preserves_cross_line_correlations(self):
         nm = np.array([500., 600.])

@@ -18,6 +18,7 @@ from astrocolor.auxiliary import (
     repr_generator_1D,
     repr_generator_2D,
     spectral_binning,
+    spectral_binning_operator,
     uniform_grid,
 )
 from astrocolor.core import nm_step, wavelength_nm_dtype
@@ -340,6 +341,56 @@ class TestSpectralBinning:
         nm0_diff = np.diff(nm0)
         br1, _ = spectral_binning(nm0, br0, None, nm1, step, nm0_diff)
         np.testing.assert_allclose(br1, nm1 / 100, rtol=0.1)
+
+    def test_partial_segments_are_integrated_exactly(self):
+        nm0 = np.array([0., 10.])
+        nm1 = np.array([0, 5])
+        values = np.array([0., 10.])
+        nm0_diff = np.diff(nm0)
+
+        br1, _ = spectral_binning(nm0, values, None, nm1, 5., nm0_diff)
+
+        operator = spectral_binning_operator(nm0, nm1, 5., nm0_diff)
+        np.testing.assert_allclose(br1, nm1)
+        np.testing.assert_allclose(operator @ values, nm1)
+        np.testing.assert_allclose(operator @ np.ones(2), np.ones(2))
+
+    def test_gap_is_filled_by_the_linear_bridge(self):
+        nm0 = np.array([400., 401., 410., 411.])
+        nm1 = np.arange(400, 415, 5)
+        values = nm0 / 100.
+        nm0_diff = np.diff(nm0)
+
+        br1, _ = spectral_binning(nm0, values, None, nm1, 5., nm0_diff)
+
+        np.testing.assert_allclose(br1, nm1 / 100.)
+
+    def test_flux_is_conserved_by_the_piecewise_linear_model(self):
+        # The input nodes include both outer bin edges, so the output bins
+        # cover the whole piecewise-linear model without extrapolation.
+        nm0 = np.array([397.5, 398., 399., 410., 420., 422.5])
+        values = np.array([0.3, 1.2, 0.7, 2.0, 0.5, 0.8])
+        nm1 = np.arange(400, 421, 5)
+        step = 5.
+        nm0_diff = np.diff(nm0)
+
+        br1, _ = spectral_binning(nm0, values, None, nm1, step, nm0_diff)
+
+        expected_flux = float(
+            np.sum(0.5 * (values[:-1] + values[1:]) * nm0_diff)
+        )
+        assert float(np.sum(br1)) * step == pytest.approx(expected_flux)
+
+    def test_spectral_binning_keeps_spatial_axes(self):
+        nm0 = np.array([400., 401., 410., 411.])
+        nm1 = np.arange(400, 415, 5)
+        values = np.repeat((nm0 / 100.)[:, np.newaxis], 2, axis=1)
+
+        br1, _ = spectral_binning(nm0, values, None, nm1, 5., np.diff(nm0))
+
+        assert br1.shape == (nm1.size, 2)
+        expected = np.repeat((nm1 / 100.)[:, np.newaxis], 2, axis=1)
+        np.testing.assert_allclose(br1, expected)
 
 
 class TestLinearInterp:

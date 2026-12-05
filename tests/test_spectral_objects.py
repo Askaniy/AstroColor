@@ -526,6 +526,37 @@ class TestDenseNonUniformBinning:
         assert spectrum.covariance_matrix.shape == (541, 541)
         assert np.all(np.isfinite(spectrum.covariance_matrix))
 
+    def test_dense_grid_with_gaps_is_binned_exactly(self):
+        nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
+        spectrum = ac.Spectrum(nm, nm / 100.)
+
+        expected_nm = np.arange(500, 546, 5)
+        np.testing.assert_array_equal(spectrum.wavelength_nm, expected_nm)
+        np.testing.assert_allclose(spectrum.spectral_dist, expected_nm / 100.)
+
+    def test_dense_grid_with_gaps_supports_sets_and_cubes(self):
+        nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
+        values = nm / 100.
+        spectrum = ac.Spectrum(nm, values)
+
+        set_values = np.repeat(values[:, np.newaxis], 2, axis=1)
+        spectral_set = ac.SpectralSet(nm, set_values)
+        np.testing.assert_allclose(
+            spectral_set.spectral_dist,
+            np.repeat(spectrum.spectral_dist[:, np.newaxis], 2, axis=1),
+        )
+
+        cube_values = np.repeat(set_values[:, :, np.newaxis], 2, axis=2)
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            cube = ac.SpectralCube(nm, cube_values)
+        np.testing.assert_allclose(
+            cube.spectral_dist,
+            np.broadcast_to(
+                spectrum.spectral_dist[:, np.newaxis, np.newaxis],
+                (spectrum.spectral_size, 2, 2),
+            ),
+        )
+
 
 def test_photon_conversion_keeps_square_spectral_set_per_spectrum():
     """ Wavelength division must follow the spectral axis when spatial size matches it. """

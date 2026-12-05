@@ -127,7 +127,7 @@ def _spectral_binning_edges(
     edges[:-1] = nm1 - 0.5 * step
     edges[-1] = nm1[-1] + 0.5 * step
     # `side='right'` maps an edge exactly on a node to the next segment with a
-    # zero fraction, matching `linear_interp()`.
+    # zero fraction, so adjacent bins share the node without counting it twice.
     indices = np.searchsorted(nm0, edges, side='right')
     intervals = np.clip(indices - 1, 0, n - 2)
     fractions = (edges - nm0[intervals]) / nm0_diff[intervals]
@@ -135,6 +135,30 @@ def _spectral_binning_edges(
         edges,
         cast(npt.NDArray[np.integer], intervals),
         cast(npt.NDArray[np.floating], fractions),
+    )
+
+
+def _partial_bin_coefficients(
+    dx: float,
+    step: float,
+    start_fraction: float,
+    end_fraction: float
+) -> tuple[float, float] | None:
+    """
+    Returns the two endpoint weights for a partially covered input segment.
+
+    The overlap is `[start_fraction, end_fraction]` of a segment with length
+    `dx`; the weights are normalized by the output bin width `step`. The
+    integral of the linear interpolant over the overlap is a trapezoid, so each
+    endpoint receives half of the overlap length plus its triangular part.
+    Returns `None` for an empty overlap.
+    """
+    if end_fraction <= start_fraction:
+        return None
+    width = dx * (end_fraction - start_fraction)
+    return (
+        0.5 * width * ((1. - start_fraction) + (1. - end_fraction)) / step,
+        0.5 * width * (start_fraction + end_fraction) / step,
     )
 
 
@@ -147,44 +171,81 @@ def spectral_binning_operator(
     """
     Builds the binning operator `A` such that `br1 = A @ br0` as a sparse matrix.
 
-    Each output bin touches only the input segments that cross its two edges,
-    so the operator has O(n + m) non-zero elements instead of an `n x n`
-    identity matrix. This is the fast path used for dense non-uniform grids.
+    The operator integrates the piecewise-linear interpolant through the input
+    samples over every output bin. Each output bin touches only the input
+    segments that cross its two edges, so the operator has O(n + m) non-zero
+    elements instead of an `n x n` identity matrix. Empty bins are filled by the
+    same interpolant, which makes the operator suitable for dense grids with
+    gaps.
     """
     _, intervals, fractions = _spectral_binning_edges(nm0, nm1, step, nm0_diff)
     diffs = np.asarray(nm0_diff, dtype=np.float64)
     output_size = np.asarray(nm1).size
-    rows: list[int] = []
-    columns: list[int] = []
-    values: list[float] = []
+    partial_rows: list[int] = []
+    partial_columns: list[int] = []
+    partial_values: list[float] = []
+    full_intervals: list[npt.NDArray[np.integer]] = []
+    full_rows: list[npt.NDArray[np.integer]] = []
+
     for output_index in range(output_size):
         left_interval = cast(int, intervals[output_index])
         right_interval = cast(int, intervals[output_index + 1])
         left_fraction = cast(float, fractions[output_index])
         right_fraction = cast(float, fractions[output_index + 1])
+        partials: tuple[tuple[int, float, float], ...]
         if left_interval == right_interval:
-            contributions: tuple[tuple[int, float], ...] = (
-                (left_interval, right_fraction - left_fraction),
-            )
+            partials = ((left_interval, left_fraction, right_fraction),)
         else:
-            contributions = (
-                (left_interval, 1. - left_fraction),
-                *((interval, 1.) for interval in range(left_interval + 1, right_interval)),
-                (right_interval, right_fraction),
+            partials = (
+                (left_interval, left_fraction, 1.),
+                (right_interval, 0., right_fraction),
             )
-        for interval, weight in contributions:
-            if weight == 0.:
+            if right_interval > left_interval + 1:
+                # Perf: fully covered segments are assembled with NumPy slices
+                # instead of one Python call per segment.
+                interior = np.arange(
+                    left_interval + 1, right_interval, dtype=np.intp
+                )
+                full_intervals.append(interior)
+                full_rows.append(
+                    np.full(interior.size, output_index, dtype=np.intp)
+                )
+        for interval, start_fraction, end_fraction in partials:
+            coefficients = _partial_bin_coefficients(
+                cast(float, diffs[interval]),
+                step,
+                start_fraction,
+                end_fraction,
+            )
+            if coefficients is None:
                 continue
-            coefficient = 0.5 * cast(float, diffs[interval]) * weight / step
-            rows.extend((output_index, output_index))
-            columns.extend((interval, interval + 1))
-            values.extend((coefficient, coefficient))
-    if not values:
+            left_coefficient, right_coefficient = coefficients
+            partial_rows.extend((output_index, output_index))
+            partial_columns.extend((interval, interval + 1))
+            partial_values.extend((left_coefficient, right_coefficient))
+
+    rows = np.asarray(partial_rows, dtype=np.intp)
+    columns = np.asarray(partial_columns, dtype=np.intp)
+    values = np.asarray(partial_values, dtype=np.float64)
+    if full_intervals:
+        interior_intervals = np.concatenate(full_intervals)
+        interior_rows = np.concatenate(full_rows)
+        interior_values = 0.5 * diffs[interior_intervals] / step
+        rows = np.concatenate((rows, interior_rows, interior_rows))
+        columns = np.concatenate(
+            (columns, interior_intervals, interior_intervals + 1)
+        )
+        values = np.concatenate(
+            (values, interior_values, interior_values)
+        )
+    if values.size == 0:
         return csr_matrix((output_size, diffs.size + 1), dtype=np.float64)
-    return csr_matrix(
-        (np.asarray(values, dtype=np.float64), (rows, columns)),
+    operator = csr_matrix(
+        (values, (rows, columns)),
         shape=(output_size, diffs.size + 1),
     )
+    operator.sum_duplicates()
+    return operator
 
 
 def spectral_binning_matrix(
@@ -195,8 +256,8 @@ def spectral_binning_matrix(
     n: int
 ) -> npt.NDArray[np.floating]:
     """
-    Builds the linear operator of the cumulative-integral binning:
-    `br1 = A @ br0`. The operator does not depend on the spatial axes.
+    Builds the dense form of `spectral_binning_operator()`: `br1 = A @ br0`.
+    The operator does not depend on the spatial axes.
 
     The operator is assembled directly from input segments, without an
     intermediate `n x n` identity matrix. Use `spectral_binning_operator()`
@@ -218,9 +279,13 @@ def spectral_binning(
     nm0_diff: npt.NDArray[np.integer | np.floating]
 ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     """
-    Cumulative-integral binning method for a uniform grid. O(n + m) for values,
-    vectorized, and does not materialize an `n x n` operator.
-    Requires at least one measurement per bin; otherwise use `spectral_downscaling()`.
+    Bins a spectrum onto a uniform grid using cumulative integrals. O(n + m)
+    for values, vectorized, and does not materialize an `n x n` operator.
+
+    The value path integrates the same piecewise-linear interpolant as
+    `spectral_binning_operator()`. Empty bins are filled by that interpolant,
+    so a dense grid with gaps is supported: a bin inside a gap receives the
+    linear bridge between the samples surrounding the gap.
 
     Standard deviations are propagated through the same linear operator as the
     values, so independent errors are combined by their variances rather than
@@ -228,7 +293,7 @@ def spectral_binning(
     """
     n = cast(int, br0.shape[0])
     spatial_shape = br0.shape[1:]
-    edges, _, _ = _spectral_binning_edges(nm0, nm1, step, nm0_diff)
+    _, intervals, fractions = _spectral_binning_edges(nm0, nm1, step, nm0_diff)
     diffs = np.asarray(nm0_diff, dtype=np.float64)
     # Cumulative trapezoidal integral at the input nodes.
     cdf = np.empty((n, *spatial_shape), dtype=np.float64)
@@ -236,7 +301,18 @@ def spectral_binning(
     increments = 0.5 * (br0[:-1] + br0[1:])
     increments *= diffs.reshape((-1, *((1,) * len(spatial_shape))))
     _ = np.cumsum(increments, axis=0, out=cdf[1:])
-    edge_cdf = linear_interp(nm0, cdf, edges, extrap_mode='linear')
+    # CDF is quadratic inside a segment, not linear: evaluate it through the
+    # segment-local quadratic to make the value path exact for linear input.
+    # Perf: this avoids building the sparse operator when only values are needed.
+    extra = (1,) * len(spatial_shape)
+    fraction = fractions.reshape((-1, *extra))
+    interval_diff = diffs[intervals].reshape((-1, *extra))
+    left_values = br0[intervals]
+    right_values = br0[intervals + 1]
+    edge_cdf = cdf[intervals] + interval_diff * (
+        left_values * fraction
+        + 0.5 * (right_values - left_values) * fraction**2
+    )
     br1 = np.diff(edge_cdf, axis=0) / step
     std1 = None
     if std0 is not None:
@@ -304,107 +380,6 @@ def linear_interp(
         y0[-1] + slope_R * cast(npt.NDArray[np.integer | np.floating], x1[exterior_mask_R] - x0[-1]).reshape(-1, *extra_dims)
     )
     return y1
-
-fwhm_factor = cast(float, np.sqrt(8 * cast(float, np.log(2))))
-
-def gaussian_width(
-    current_resolution: npt.NDArray[np.floating],
-    target_resolution: float
-) -> npt.NDArray[np.floating]:
-    return np.sqrt(np.abs(target_resolution**2 - current_resolution**2)) / fwhm_factor
-
-def gaussian_convolution(
-    nm0: npt.NDArray[np.integer | np.floating],
-    br0: npt.NDArray[np.floating],
-    nm1: npt.NDArray[np.integer | np.floating],
-    step: float
-) -> npt.NDArray[np.floating]:
-    """
-    Applies Gaussian convolution to a non-uniform sparse mesh. Eliminates holes and noise from spectral axis.
-
-    Args
-    - nm0: original spectral axis
-    - br0: original spectrum
-    - nm1: required uniform grid
-    - step: standard deviation of the Gaussian
-    """
-    factor = -0.5 / step**2 # Gaussian exponent multiplier
-    br1 = np.empty_like(nm1, dtype=br0.dtype)
-    for i in range(len(nm1)):
-        br0_convolved = br0 * np.exp(factor * (nm0 - cast(float, nm1[i]))**2)
-        br1[i] = np.average(br0, weights=br0_convolved)
-    return br1
-
-def spectral_downscaling(
-    nm0: npt.NDArray[np.integer | np.floating],
-    br0: npt.NDArray[np.floating],
-    std0: npt.NDArray[np.floating] | None,
-    nm1: npt.NDArray[np.integer],
-    step: float
-) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
-    """
-    Returns spectrum brightness values with decreased resolution.
-    Incoming graphs or point clouds may have gaps and areas of varying resolution.
-
-    Args
-    - nm0: original spectral axis
-    - br0: original spectrum, spectral set or spectral cube
-    - std0: their standard deviations
-    - nm1: required uniform grid
-    - step: resolution of the required uniform grid
-
-    It is known that the Gaussian standard deviation, without any assumptions, must correspond to the grid step.
-    Knowing the required "blur" and the local "blur", the missing degree of "blur" can be calculated from
-    the error propagation equation.
-
-    The idea is inspired by https://gist.github.com/keflavich/37a2705fb4add9a2491caf2dfa195efd
-    """
-    cube_flag = br0.ndim == 3 # spectral cube processing
-    finite = np.isfinite(br0)
-    nm0 = nm0[finite]
-    br0 = br0[finite]
-    if std0 is not None:
-        std0 = std0[finite]
-    if br0.size and br0.min() < 0:
-        br0 = np.clip(br0, cast(float, np.nextafter(0, 1)), None) # strange NumPy errors with weights without it
-    # Obtaining a graph of standard deviations for a Gaussian
-    nm_diff = np.diff(nm0)
-    nm_mid = (nm0[1:] + nm0[:-1]) * 0.5
-    # Calculates the continuous (smoothed by gaussian) density of the original spectral grid
-    std_local = gaussian_width(gaussian_convolution(nm_mid, nm_diff, nm1, step*2), step) # missing "blur"
-    # Gaussian exponent multipliers (0.001 is a small value to prevent zero division error like with 203 Pompeja)
-    factors = -0.5 / np.clip(std_local, 0.001, None)**2
-    # Convolution with Gaussian of variable standard deviation
-    br1 = np.empty_like(nm1, dtype=br0.dtype)
-    if cube_flag:
-        br1 = stretch(br1, br0.shape[1:3])
-    if std0 is None:
-        std1 = None
-        uncertainty_weights = np.ones_like(nm0)
-    else:
-        std1 = np.empty_like(br1)
-        uncertainty_weights = std0**(-2)
-    for i in range(len(nm1)):
-        # Variable convolution kernel
-        gaussian_weights = np.exp(cast(float, factors[i]) * (nm0 - cast(float, nm1[i]))**2)
-        weights = uncertainty_weights * gaussian_weights
-        if cube_flag:
-            weights = stretch(weights, br0.shape[1:3])
-        try:
-            br1[i] = np.average(br0, weights=weights, axis=0)
-            if std1 is not None:
-                # Assumed formula, not proved (Problem 3)
-                std1[i] = np.sum(weights, axis=0)**(-0.5)
-                # If we had normal binning (on a limited interval), the formula would be
-                # np.sum(uncertainty_weights[i])**(-0.5),
-                # and at the limit, it would give σ1 = σ0 / sqrt(N)
-                # Taking advantage of the fact that gaussian_weights take values from 1
-                # at the center to 0 at infinity, I use them for summation of uncertainty_weights
-        except ZeroDivisionError:
-            br1[i] = np.average(br0, axis=0)
-            if std1 is not None:
-                std1[i] = 0
-    return br1, std1
 
 def spatial_downscaling(
     spectral_dist: npt.NDArray[np.floating],
