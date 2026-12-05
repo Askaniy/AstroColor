@@ -7,11 +7,6 @@ import pytest
 
 import astrocolor as ac
 from astrocolor.algebra import div_value, mul_value
-from astrocolor.auxiliary import (
-    interpolate,
-    spectral_binning,
-    spectral_binning_matrix,
-)
 from astrocolor.config import Config
 from astrocolor.errors import (
     ErasingCorrelationsWarning,
@@ -21,6 +16,8 @@ from astrocolor.errors import (
     SpatialAxisWarning,
     SpectralAxisWarning,
 )
+from astrocolor.interpolation import interpolate
+from astrocolor.resampling import spectral_binning, spectral_binning_matrix
 from astrocolor.uncertainty import (
     Uncertainty,
     combine_covariance_terms,
@@ -1243,22 +1240,22 @@ class TestCovarianceHandling:
         np.testing.assert_allclose(obj.covariance_matrix[:, :, 1], covariance)
 
     def test_spectral_binning_standard_deviation_uses_variances(self):
-        nm0 = np.array([400., 405., 410., 415., 420.])
-        nm1 = np.array([405, 410, 415])
-        br0 = np.ones(nm0.size)
-        std0 = np.array([0.1, 0.1, 0.2, 0.2, 0.2])
-        diff = np.diff(nm0)
+        x = np.array([400., 405., 410., 415., 420.])
+        x_new = np.array([405, 410, 415])
+        y = np.ones(x.size)
+        y_std = np.array([0.1, 0.1, 0.2, 0.2, 0.2])
+        x_diff = np.diff(x)
 
-        _, std1 = spectral_binning(nm0, br0, std0, nm1, 5., diff)
+        _, y_std_new = spectral_binning(x, y, y_std, x_new, 5., x_diff)
 
-        operator = spectral_binning_matrix(nm0, nm1, 5., diff, nm0.size)
+        operator = spectral_binning_matrix(x, x_new, 5., x_diff, x.size)
         variance = cast(
             npt.NDArray[np.floating],
-            np.einsum('ai,i...,ai->a...', operator, std0**2, operator),
+            np.einsum('ai,i...,ai->a...', operator, y_std**2, operator),
         )
         expected = cast(npt.NDArray[np.floating], np.sqrt(variance))
-        assert std1 is not None
-        np.testing.assert_allclose(std1, expected)
+        assert y_std_new is not None
+        np.testing.assert_allclose(y_std_new, expected)
 
     def test_constructor_interpolation_of_standard_deviation_uses_variances(self):
         nm = np.array([500., 512., 524., 536., 548., 560., 572., 584., 596.])

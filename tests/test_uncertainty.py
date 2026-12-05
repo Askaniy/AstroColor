@@ -63,7 +63,7 @@ def test_arithmetic_on_standard_deviations_stays_compact():
     np.testing.assert_allclose(scaled_std**2, 4 * std**2)
 
 
-def test_linear_interpolation_promotes_to_covariance():
+def test_interpolate_linear_promotes_to_covariance():
     nm = np.array([500., 512., 524., 536., 548., 560., 572., 584., 596.])
     std = np.linspace(0.1, 0.2, nm.size)
     obj = ac.Spectrum(nm, np.ones(nm.size), std)

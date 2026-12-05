@@ -13,15 +13,9 @@ import numpy as np
 import numpy.typing as npt
 
 from .auxiliary import (
-    agglomerate,
-    extrapolating,
     grid_endpoints_preprocessing,
     integrate,
-    interpolation_values,
-    interpolation_weights,
     is_diagonal,
-    spectral_binning,
-    spectral_binning_operator,
     stretch,
 )
 from .config import Config
@@ -54,6 +48,9 @@ from .errors import (
     unsorted_wavelengths_warning,
     zero_brightness_warning,
 )
+from .extrapolation import extrapolate
+from .interpolation import interpolate, interpolation_weights
+from .resampling import agglomerate, spectral_binning, spectral_binning_operator
 from .uncertainty import Uncertainty
 
 
@@ -243,7 +240,7 @@ class SpectralObject(SpectralAxisObject):
                         float(cast(float, agglomerated.wavelength_nm[-1])),
                     )
                     if uncertainty_obj is None:
-                        sd = interpolation_values(
+                        sd = interpolate(
                             agglomerated.wavelength_nm,
                             agglomerated.spectral_dist,
                             nm_uniform,
@@ -263,16 +260,16 @@ class SpectralObject(SpectralAxisObject):
                             # interpolation, avoiding an intermediate full
                             # covariance and a second propagation pass for the
                             # common 1D case.
-                            interpolation = np.zeros(
+                            interpolation_operator = np.zeros(
                                 (nm_uniform.size, agglomerated.spectral_dist.size),
                                 dtype=np.float64,
                             )
                             rows = np.arange(nm_uniform.size)
-                            interpolation[rows, left] = weight_left
-                            interpolation[rows, right] = weight_right
+                            interpolation_operator[rows, left] = weight_left
+                            interpolation_operator[rows, right] = weight_right
                             if agglomerated.merge_matrix is not None:
-                                interpolation = interpolation @ agglomerated.merge_matrix.toarray()
-                            uncertainty_obj = uncertainty_obj.propagate(interpolation)
+                                interpolation_operator = interpolation_operator @ agglomerated.merge_matrix.toarray()
+                            uncertainty_obj = uncertainty_obj.propagate(interpolation_operator)
                         else:
                             # Spatial data: the merge matrix is common to all
                             # pixels, while interpolation weights vary per pixel.
@@ -584,8 +581,8 @@ class SpectralObject(SpectralAxisObject):
         std = None
         if old_uncertainty is not None:
             std = old_uncertainty.standard_deviation
-        # Extrapolating
-        nm, br, std = extrapolating(old_wavelengths, self.spectral_dist, std, requested_wavelengths, nm_step)
+        # Extrapolation
+        nm, br, std = extrapolate(old_wavelengths, self.spectral_dist, std, requested_wavelengths, nm_step)
         # Creating new object
         obj = copy(self)
         obj.wavelength_nm = nm

@@ -1,0 +1,367 @@
+"""
+Robust log-log extrapolation of spectral edges.
+"""
+
+from typing import Literal, cast, overload
+
+import numpy as np
+import numpy.typing as npt
+
+from .interpolation import interpolate
+
+
+def _median_ignoring_nan(
+    sorted_values: npt.NDArray[np.floating],
+    count: npt.NDArray[np.integer],
+) -> npt.NDArray[np.floating]:
+    """
+    Returns the median of each column of `sorted_values`.
+
+    Invalid entries are `nan`, which `np.sort()` places at the end, so the
+    first `count` entries of every column are the valid ones. Taking the two
+    middle values directly avoids the masked-array machinery of
+    `np.ma.median()`; the result is the same even-count average.
+    """
+    lower = np.maximum((count - 1) // 2, 0)
+    upper = np.maximum(count // 2, 0)
+    lower_values = cast(
+        npt.NDArray[np.floating],
+        np.take_along_axis(sorted_values, lower[np.newaxis, ...], axis=0)[0],
+    )
+    upper_values = cast(
+        npt.NDArray[np.floating],
+        np.take_along_axis(sorted_values, upper[np.newaxis, ...], axis=0)[0],
+    )
+    median = 0.5 * (lower_values + upper_values)
+    return cast(npt.NDArray[np.floating], np.where(count > 0, median, np.nan))
+
+def _median_all_valid(
+    values: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    """
+    Returns the median along axis 0 of an all-valid `values` array.
+
+    Perf: `ndarray.partition()` selects the middle value in place, avoiding the
+    copy and full sort of `np.median()`. Together with the vectorized pairwise
+    slopes this keeps the whole estimator around 5 ms per 61 x 100 x 100 cube
+    tail instead of the tens of milliseconds spent in masked-array sorting.
+    """
+    count = cast(int, values.shape[0])
+    lower = (count - 1) // 2
+    upper = count // 2
+    if lower == upper:
+        _ = values.partition(upper, axis=0)
+        return cast(npt.NDArray[np.floating], values[upper]).copy()
+    _ = values.partition([lower, upper], axis=0)
+    return cast(npt.NDArray[np.floating], 0.5 * (values[lower] + values[upper]))
+
+def _robust_log_slope(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    side: Literal['left', 'right'],
+    window: int = 7,
+    with_error: bool = True,
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None] | None:
+    """
+    Returns the median pairwise log-log slope and, optionally, its robust
+    standard error.
+
+    The median of all pairwise slopes makes one noisy or nearly coincident
+    pair harmless while keeping the slope tied to the overall edge trend.
+    The slope has one value per spatial pixel and is `nan` where no positive
+    pair exists. The error is omitted when the caller does not need it, which
+    skips the second median pass.
+    """
+    x_f = np.asarray(x, dtype=np.float64)
+    y_f = np.asarray(y, dtype=np.float64)
+    size = min(window, x_f.size)
+    if size < 2:
+        return None
+    if side == 'left':
+        x_edge = x_f[:size]
+        y_edge = y_f[:size]
+    else:
+        x_edge = x_f[-size:]
+        y_edge = y_f[-size:]
+    positive_x = x_edge > 0
+    if not np.any(positive_x):
+        return None
+    ln_x = np.log(np.where(positive_x, x_edge, 1.))
+    first, second = np.triu_indices(size, 1)
+    pair_count = first.size
+    spatial_shape = y_f.shape[1:]
+    d_ln_x = cast(npt.NDArray[np.floating], ln_x[second] - ln_x[first])
+    positive_y = y_edge > 0
+    ln_y = np.log(np.where(positive_y, y_edge, 1.))
+    slopes = np.empty((pair_count, *spatial_shape), dtype=np.float64)
+
+    # Perf: fill the at most 21 pair columns with contiguous views instead of
+    # fancy-indexing all pairs at once. The common cube edge is entirely
+    # positive, so validity masks are skipped and the median is selected in
+    # place.
+    if (
+        np.all(positive_y)
+        and np.all(positive_x)
+        and np.all(cast(npt.NDArray[np.bool_], d_ln_x != 0))
+    ):
+        count = pair_count
+        for index in range(pair_count):
+            denominator = cast(float, d_ln_x[index]) if d_ln_x[index] != 0. else 1.
+            slopes[index] = (ln_y[second[index]] - ln_y[first[index]]) / denominator
+        median = _median_all_valid(slopes)
+        if not with_error:
+            return median, None
+        deviations = np.abs(slopes - median[np.newaxis, ...])
+        mad = _median_all_valid(deviations)
+    else:
+        valid = np.empty((pair_count, *spatial_shape), dtype=bool)
+        for index in range(pair_count):
+            denominator = cast(float, d_ln_x[index])
+            pair_valid = (
+                positive_y[first[index]]
+                & positive_y[second[index]]
+                & positive_x[first[index]]
+                & positive_x[second[index]]
+                & (denominator != 0.)
+            )
+            valid[index] = pair_valid
+            safe_denominator = denominator if denominator != 0. else 1.
+            slopes[index] = np.where(
+                pair_valid,
+                (ln_y[second[index]] - ln_y[first[index]]) / safe_denominator,
+                np.nan,
+            )
+        count = np.sum(valid, axis=0)
+        sorted_slopes = np.sort(slopes, axis=0)
+        median = _median_ignoring_nan(sorted_slopes, count)
+        if not with_error:
+            return median, None
+        sorted_deviation = np.sort(
+            np.abs(sorted_slopes - median[np.newaxis, ...]), axis=0
+        )
+        mad = _median_ignoring_nan(sorted_deviation, count)
+
+    # For normal data sigma ~= 1.4826*MAD and the median standard error is
+    # ~= 1.253*sigma/sqrt(n), hence ~= 1.858*MAD/sqrt(n).
+    slope_std = 1.858 * mad / np.sqrt(np.maximum(count, 1))
+    slope_std = np.where(count > 1, slope_std, np.nan)
+    return (
+        median,
+        cast(npt.NDArray[np.floating], slope_std),
+    )
+
+def _power_law_tail(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    x_new: npt.NDArray[np.integer | np.floating],
+    side: Literal['left', 'right'],
+    with_error: bool = True,
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    """
+    Continues a positive edge with a robust log-log power law.
+
+    Returns the tail values and, when `with_error` is set, the per-point robust
+    slope error. Pixels without a usable positive slope, and non-positive
+    edges, keep the local `interpolate()` behavior (constant or linear
+    fallback).
+    """
+    y_f = np.asarray(y, dtype=np.float64)
+    x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
+
+    # Use the first or last sample as the power-law anchor.
+    edge_index = -1 if side == 'right' else 0
+    edge_x = float(np.asarray(x, dtype=np.float64)[edge_index])  # pyright: ignore[reportAny]
+    edge_y = cast(npt.NDArray[np.floating], y_f[edge_index])
+
+    # A robust slope is estimated from the edge window. Without a positive
+    # anchor or a usable slope, keep the local fallback for the whole tail.
+    statistics = _robust_log_slope(x, y_f, side, with_error=with_error)
+    if statistics is None or edge_x <= 0:
+        return interpolate(x, y_f, x_new_f), None
+    slope, slope_std = statistics
+
+    # Evaluate the power law only where it is well-defined: positive anchor,
+    # finite slope, and positive target wavelength.
+    extra = (1,) * (y_f.ndim - 1)
+    positive = edge_y > 0
+    usable = positive & np.isfinite(slope)
+    positive_target = x_new_f > 0
+
+    # Perf: when every pixel and target is usable, evaluate the tail directly
+    # and skip the per-pixel masks, safe replacements and the local fallback.
+    # This is the common positive cube case; the code below is only needed for
+    # mixed zero/negative pixels.
+    if np.all(usable) and np.all(positive_target):
+        delta = cast(
+            npt.NDArray[np.floating],
+            np.log(x_new_f / edge_x).reshape((-1, *extra)),
+        )
+        with np.errstate(over='ignore', invalid='ignore'):
+            values = edge_y * np.exp(slope[np.newaxis, ...] * delta)
+        if np.all(np.isfinite(values)):
+            if slope_std is None:
+                return values, None
+            slope_std_b = np.broadcast_to(slope_std[np.newaxis, ...], values.shape)
+            return values, slope_std_b
+
+    safe_edge = cast(npt.NDArray[np.floating], np.where(positive, edge_y, 1.))
+    safe_slope = cast(npt.NDArray[np.floating], np.where(np.isfinite(slope), slope, 0.))
+    safe_x_new = np.where(positive_target, x_new_f, edge_x)
+    delta = cast(npt.NDArray[np.floating], np.log(safe_x_new / edge_x).reshape((-1, *extra)))
+    with np.errstate(over='ignore', invalid='ignore'):
+        values = safe_edge * np.exp(safe_slope[np.newaxis, ...] * delta)
+
+    # Overflowed values and non-positive targets are not physical tail points.
+    valid = usable[np.newaxis, ...] & positive_target.reshape((-1, *extra))
+    valid &= np.isfinite(values)
+
+    # The all-valid case returned through the fast path above, so only invalid
+    # pixels need the local interpolation. Computing it on demand avoids a full
+    # log-log pass over every tail point (about 13 ms on a 61 x 100 x 100 cube).
+    fallback = interpolate(x, y_f, x_new_f)
+    values = cast(npt.NDArray[np.floating], np.where(valid, values, fallback))
+    if slope_std is None:
+        return values, None
+
+    # Broadcast the slope error to the output shape; pixels on the fallback
+    # path carry no power-law slope error.
+    slope_std_b = np.broadcast_to(slope_std[np.newaxis, ...], values.shape)
+    slope_std_b = np.where(valid, slope_std_b, np.nan)
+    return values, cast(npt.NDArray[np.floating], slope_std_b)
+
+def _extrapolation_std(
+    y_std_edge: npt.NDArray[np.floating],
+    y_edge: npt.NDArray[np.floating],
+    y_new: npt.NDArray[np.floating],
+    x_edge: float,
+    x_new: npt.NDArray[np.integer | np.floating],
+    slope_std: npt.NDArray[np.floating] | None = None,
+) -> npt.NDArray[np.floating]:
+    """
+    Adds the edge-value and slope terms of the log-log tail uncertainty.
+
+    The edge value contributes `sigma_edge * y_new / y_edge`; an uncertain
+    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. A zero edge stays
+    exactly zero with zero uncertainty; a non-positive edge is continued as a
+    constant and keeps its uncertainty.
+    """
+    ratio = y_new / np.where(y_edge > 0, y_edge, 1.)
+    variance = (y_std_edge * ratio)**2
+    if slope_std is not None:
+        extra = (1,) * (y_new.ndim - 1)
+        safe_x = np.where(np.asarray(x_new) > 0, x_new, x_edge)
+        delta = np.log(safe_x / x_edge).reshape((-1, *extra))
+        safe_slope_std = np.where(np.isfinite(slope_std), slope_std, 0.)
+        variance += (y_new * delta * safe_slope_std)**2
+    result = np.sqrt(variance)
+    return np.where(y_edge == 0, 0., result)  # pyright: ignore[reportAny]
+
+
+@overload
+def extrapolate(
+    x: npt.NDArray[np.integer],
+    y: npt.NDArray[np.floating],
+    y_std: npt.NDArray[np.floating] | None,
+    x_new: npt.NDArray[np.integer | np.floating],
+    step: int
+) -> tuple[npt.NDArray[np.integer], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    ...
+
+@overload
+def extrapolate(
+    x: npt.NDArray[np.floating],
+    y: npt.NDArray[np.floating],
+    y_std: npt.NDArray[np.floating] | None,
+    x_new: npt.NDArray[np.integer | np.floating],
+    step: int
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    ...
+
+@overload
+def extrapolate(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    y_std: npt.NDArray[np.floating] | None,
+    x_new: npt.NDArray[np.integer | np.floating],
+    step: int
+) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    ...
+
+def extrapolate(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    y_std: npt.NDArray[np.floating] | None,
+    x_new: npt.NDArray[np.integer | np.floating],
+    step: int
+) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    """
+    Extends a curve to `x_new` with a log-log power law on each positive
+    edge. Only the parts outside the existing grid are added.
+
+    A zero edge pixel stays zero with zero uncertainty (most likely it is a
+    filter profile). A non-positive edge is continued as a constant. For a
+    positive edge, the tail follows the robust edge slope and its uncertainty
+    includes the relative edge error and the slope term.
+    """
+    x = np.asarray(x)
+    y = np.asarray(y)
+    spatial_shape = y.shape[1:]  # (,) for 1D; (n,) for 2D; (w, h) for 3D
+    x_first = cast(float, x[0])
+    x_last = cast(float, x[-1])
+    x_new_first = cast(float, x_new[0])
+    x_new_last = cast(float, x_new[-1])
+    if len(x) == 1:  # one point: constant continuation
+        x_tail = np.arange(min(x_new_first, x_first), max(x_new_last, x_first) + step, step, dtype=x.dtype)
+        y_edge = cast(npt.NDArray[np.floating], np.asarray(y[0]))  # pyright: ignore[reportAny]
+        y_tail = np.broadcast_to(y_edge, (x_tail.size, *spatial_shape)).copy()
+        y_std_tail = None
+        if y_std is not None:
+            y_std_edge = cast(npt.NDArray[np.floating], np.asarray(y_std[0]))  # pyright: ignore[reportAny]
+            y_std_tail = np.broadcast_to(y_std_edge, (x_tail.size, *spatial_shape)).copy()
+            if y_std_tail.sum() == 0:
+                y_std_tail = None
+        return x_tail, y_tail, y_std_tail
+    # Perf: concatenate blocks once instead of repeated np.append copies.
+    x_blocks: list[npt.NDArray[np.integer | np.floating]] = []
+    y_blocks: list[npt.NDArray[np.floating]] = []
+    y_std_blocks: list[npt.NDArray[np.floating]] = []
+
+    def add_tail(
+        side: Literal['left', 'right'],
+        x_tail: npt.NDArray[np.integer | np.floating],
+    ) -> None:
+        """ Appends one extrapolated edge block and its uncertainty. """
+        y_tail, slope_std = _power_law_tail(x, y, x_tail, side, with_error=y_std is not None)
+        x_blocks.append(x_tail)
+        y_blocks.append(y_tail)
+        if y_std is None:
+            return
+        edge = 0 if side == 'left' else -1
+        y_std_blocks.append(_extrapolation_std(
+            cast(npt.NDArray[np.floating], np.asarray(y_std[edge])),  # pyright: ignore[reportAny]
+            cast(npt.NDArray[np.floating], np.asarray(y[edge])),  # pyright: ignore[reportAny]
+            y_tail, x_first if side == 'left' else x_last, x_tail, slope_std,
+        ))
+
+    if x_first > x_new_first:
+        # Extrapolation to blue
+        x_tail = np.arange(x_new_first, x_first, step, dtype=x.dtype)
+        if x_tail.size:
+            add_tail('left', x_tail)
+    x_blocks.append(x)
+    y_blocks.append(y)
+    if y_std is not None:
+        y_std_blocks.append(y_std)
+    if x_last < x_new_last:
+        # Extrapolation to red
+        x_tail = np.arange(x_last, x_new_last, step, dtype=x.dtype) + step
+        if x_tail.size:
+            add_tail('right', x_tail)
+    x_out = np.concatenate(x_blocks)
+    y_out = np.concatenate(y_blocks, axis=0)
+    y_std_out = None
+    if y_std is not None:
+        y_std_out = np.concatenate(y_std_blocks, axis=0)
+    if y_std_out is not None and y_std_out.sum() == 0:
+        y_std_out = None
+    return x_out, y_out, y_std_out

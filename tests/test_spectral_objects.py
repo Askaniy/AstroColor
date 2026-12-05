@@ -6,12 +6,13 @@ import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
-from astrocolor.auxiliary import agglomerate, interpolate, trapezoid_weights
 from astrocolor.errors import (
     LowOverlapWarning,
     NonFiniteValuesWarning,
     SpectralAxisWarning,
 )
+from astrocolor.interpolation import interpolate
+from astrocolor.resampling import agglomerate, trapezoid_weights
 
 # === Spectral Objects Creation & Properties Tests ===
 
@@ -494,12 +495,12 @@ class TestDenseNonUniformBinning:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        from astrocolor import auxiliary
+        from astrocolor import resampling
 
         def fail(*_args: object, **_kwargs: object) -> None:
             raise AssertionError('The dense binning operator must not be built')
 
-        monkeypatch.setattr(auxiliary, 'spectral_binning_matrix', fail)
+        monkeypatch.setattr(resampling, 'spectral_binning_matrix', fail)
         nm = np.linspace(300., 3000., 30055)
 
         spectrum = ac.Spectrum(nm, np.ones_like(nm))
@@ -511,12 +512,12 @@ class TestDenseNonUniformBinning:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        from astrocolor import auxiliary
+        from astrocolor import resampling
 
         def fail(*_args: object, **_kwargs: object) -> None:
             raise AssertionError('The dense binning operator must not be built')
 
-        monkeypatch.setattr(auxiliary, 'spectral_binning_matrix', fail)
+        monkeypatch.setattr(resampling, 'spectral_binning_matrix', fail)
         nm = np.linspace(300., 3000., 30055)
         std = np.full(nm.size, 0.1)
 
