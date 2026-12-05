@@ -254,15 +254,15 @@ class SpectralObject(SpectralAxisObject):
                             agglomerated.spectral_dist,
                             nm_uniform,
                         )
+                        sd = (
+                            weight_left * agglomerated.spectral_dist[left]
+                            + weight_right * agglomerated.spectral_dist[right]
+                        )
                         if sd.ndim == 1:
                             # Perf: one dense operator handles both merging and
                             # interpolation, avoiding an intermediate full
                             # covariance and a second propagation pass for the
                             # common 1D case.
-                            sd = (
-                                weight_left * agglomerated.spectral_dist[left]
-                                + weight_right * agglomerated.spectral_dist[right]
-                            )
                             interpolation = np.zeros(
                                 (nm_uniform.size, agglomerated.spectral_dist.size),
                                 dtype=np.float64,
@@ -276,10 +276,6 @@ class SpectralObject(SpectralAxisObject):
                         else:
                             # Spatial data: the merge matrix is common to all
                             # pixels, while interpolation weights vary per pixel.
-                            sd = (
-                                weight_left * agglomerated.spectral_dist[left]
-                                + weight_right * agglomerated.spectral_dist[right]
-                            )
                             if agglomerated.merge_matrix is not None:
                                 uncertainty_obj = uncertainty_obj.propagate(
                                     agglomerated.merge_matrix

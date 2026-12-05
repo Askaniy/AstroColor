@@ -162,6 +162,21 @@ def test_reconstruct_photospectral_cube(
     benchmark(ac.get_spectrometry, photospectral_cube, wavelengths)
 
 
+def test_spectrometry_cube_extrapolation(
+    benchmark: BenchmarkFixture,
+    spectral_cube: ac.SpectralCube,
+) -> None:
+    # Isolates the log-log tail path used by photometry of a cube outside its
+    # wavelength range (see `get_photometry()` and `ColorImage.from_spectral_data()`).
+    benchmark(
+        ac.get_spectrometry,
+        spectral_cube,
+        ac.visible_range,
+        clip=True,
+        overlap='extrapolate',
+    )
+
+
 def test_color_line_from_spectral_set(
     benchmark: BenchmarkFixture,
     spectral_set: ac.SpectralSet,

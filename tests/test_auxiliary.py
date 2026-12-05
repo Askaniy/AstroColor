@@ -1,15 +1,19 @@
+import warnings
 from math import log, sqrt
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 
 from astrocolor.auxiliary import (
+    _robust_log_slope,  # pyright: ignore[reportPrivateUsage]
     color_index_splitter,
     color_indices_parser,
     get_extremal_grid_endpoints,
     grid_endpoints_preprocessing,
+    interpolation_values,
+    interpolation_weights,
     is_diagonal,
     linear_interp,
     mag2irradiance,
@@ -510,6 +514,33 @@ class TestLinearInterp:
         np.testing.assert_allclose(y_const[0], y0[0])  # pyright: ignore[reportAny]
         np.testing.assert_allclose(y_const[2], y0[-1])  # pyright: ignore[reportAny]
 
+    def test_duplicate_x0_zero_dx_uses_the_left_segment(self):
+        # A duplicate pair has dx == 0. The interpolation fraction is defined
+        # as zero there, so the value stays at the right corner of that pair
+        # instead of producing inf/nan from a zero denominator.
+        x0 = np.array([400., 400., 500.])
+        y0 = np.array([1., 2., 4.])
+        x1 = np.array([390., 400., 450., 500.])
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            left, right, weight_left, weight_right = interpolation_weights(x0, y0, x1)
+            values = cast(
+                npt.NDArray[np.floating],
+                weight_left * y0[left] + weight_right * y0[right],
+            )
+        np.testing.assert_array_equal(left, [0, 1, 1, 1])
+        np.testing.assert_array_equal(right, [1, 2, 2, 2])
+        np.testing.assert_allclose(values, [1., 2., 2.88352847, 4.])
+
+    def test_duplicate_x0_with_non_positive_values_uses_the_zero_dx_guard(self):
+        x0 = np.array([400., 400., 500.])
+        y0 = np.array([-1., 2., 4.])
+        x1 = np.array([390., 400., 450., 500.])
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            values = interpolation_values(x0, y0, x1)
+        np.testing.assert_allclose(values, [-1., 2., 2.88352847, 4.])
+
     # Existing test: full-range interpolation with both modes
     def test_full_range_interpolation(self):
         x0 = np.array([3, 5, 8, 9, 11])
@@ -529,6 +560,117 @@ class TestLinearInterp:
         ]
         np.testing.assert_allclose(y_nearest, expected_nearest, rtol=1e-5)
         np.testing.assert_allclose(y_linear, expected_linear, rtol=1e-5)
+
+
+class TestRobustLogSlope:
+    """ The optimized slope estimator must match the masked-array reference. """
+
+    @staticmethod
+    def _reference(
+        x: npt.NDArray[np.floating],
+        y: npt.NDArray[np.floating],
+        side: Literal['left', 'right'],
+        window: int = 7,
+    ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]]:
+        size = min(window, x.size)
+        if size < 2 or not np.any(x > 0):
+            raise ValueError('The reference requires at least two positive points')
+        x_edge = x[:size] if side == 'left' else x[-size:]
+        y_edge = y[:size] if side == 'left' else y[-size:]
+        positive_x = x_edge > 0
+        ln_x = np.log(np.where(positive_x, x_edge, 1.))
+        first, second = np.triu_indices(size, 1)
+        extra = (1,) * (y.ndim - 1)
+        y_first = y_edge[first]
+        y_second = y_edge[second]
+        d_ln_x = cast(
+            npt.NDArray[np.floating],
+            (ln_x[second] - ln_x[first]).reshape((-1, *extra)),
+        )
+        valid = cast(
+            npt.NDArray[np.bool_],
+            (y_first > 0)
+            & (y_second > 0)
+            & positive_x[first].reshape((-1, *extra))
+            & positive_x[second].reshape((-1, *extra))
+            & (d_ln_x != 0),
+        )
+        d_ln_y = (
+            np.log(np.where(y_second > 0, y_second, 1.))
+            - np.log(np.where(y_first > 0, y_first, 1.))
+        )
+        slopes = cast(
+            npt.NDArray[np.floating],
+            np.where(valid, d_ln_y / np.where(d_ln_x != 0, d_ln_x, 1.), np.nan),  # pyright: ignore[reportAny]
+        )
+        with np.errstate(invalid='ignore'):
+            median = np.nanmedian(slopes, axis=0)
+            mad = cast(
+                npt.NDArray[np.floating],
+                np.nanmedian(np.abs(slopes - median[np.newaxis, ...]), axis=0),
+            )
+        count = cast(npt.NDArray[np.integer], np.sum(valid, axis=0))
+        slope_std = 1.858 * mad / np.sqrt(np.maximum(count, 1))
+        slope_std = cast(
+            npt.NDArray[np.floating],
+            np.where(count > 1, slope_std, np.nan),
+        )
+        return median, slope_std
+
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    def test_all_positive_matches_reference(
+        self, side: Literal['left', 'right']
+    ) -> None:
+        rng = np.random.default_rng(7)
+        x = np.arange(400., 701., 5.)
+        y = rng.random((61, 20, 30)) + 0.1
+        result = _robust_log_slope(x, y, side)
+        assert result is not None
+        slope, slope_std = result
+        assert slope_std is not None
+        expected_slope, expected_std = self._reference(x, y, side)
+        np.testing.assert_allclose(slope, expected_slope, rtol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(slope_std, expected_std, rtol=1e-12, equal_nan=True)
+
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    def test_mixed_pixels_match_reference(
+        self, side: Literal['left', 'right']
+    ) -> None:
+        rng = np.random.default_rng(8)
+        x = np.arange(400., 701., 5.)
+        y = np.where(rng.random((61, 20, 30)) > 0.2, rng.random((61, 20, 30)) + 0.1, 0.)
+        result = _robust_log_slope(x, y, side)
+        assert result is not None
+        slope, slope_std = result
+        assert slope_std is not None
+        expected_slope, expected_std = self._reference(x, y, side)
+        np.testing.assert_allclose(slope, expected_slope, rtol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(slope_std, expected_std, rtol=1e-12, equal_nan=True)
+
+    def test_repeated_wavelength_uses_the_valid_pairs(self) -> None:
+        rng = np.random.default_rng(10)
+        x = np.array([400., 400., 420., 450., 490., 530., 580.])
+        y = rng.random((7, 20, 30)) + 0.1
+        result = _robust_log_slope(x, y, 'left')
+        assert result is not None
+        slope, slope_std = result
+        assert slope_std is not None
+        expected_slope, expected_std = self._reference(x, y, 'left')
+        np.testing.assert_allclose(slope, expected_slope, rtol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(slope_std, expected_std, rtol=1e-12, equal_nan=True)
+
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    def test_slope_does_not_depend_on_error_request(
+        self, side: Literal['left', 'right']
+    ) -> None:
+        rng = np.random.default_rng(9)
+        x = np.arange(400., 701., 5.)
+        y = rng.random((61, 20, 30)) + 0.1
+        with_error = _robust_log_slope(x, y, side)
+        without_error = _robust_log_slope(x, y, side, with_error=False)
+        assert with_error is not None and without_error is not None
+        np.testing.assert_array_equal(with_error[0], without_error[0])
+        assert without_error[1] is None
 
 
 class TestReprGenerator1D:
