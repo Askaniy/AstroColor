@@ -8,7 +8,7 @@ import pytest
 import astrocolor as ac
 from astrocolor.algebra import div_value, mul_value
 from astrocolor.auxiliary import (
-    interpolation_matrix,
+    interpolate,
     spectral_binning,
     spectral_binning_matrix,
 )
@@ -33,6 +33,24 @@ from astrocolor.uncertainty import (
 pytestmark = pytest.mark.filterwarnings(
     'ignore::astrocolor.errors.LowOverlapWarning'
 )
+
+def _finite_difference_jacobian(
+    x0: npt.NDArray[np.integer | np.floating],
+    y0: npt.NDArray[np.floating],
+    x1: npt.NDArray[np.integer | np.floating],
+    step: float = 1e-6,
+) -> npt.NDArray[np.floating]:
+    """Independent Jacobian oracle for the interpolation tests."""
+    jacobian = np.empty((x1.size, y0.size), dtype=np.float64)
+    for column in range(y0.size):
+        plus = y0.copy()
+        minus = y0.copy()
+        plus[column] += step
+        minus[column] -= step
+        jacobian[:, column] = (
+            interpolate(x0, plus, x1) - interpolate(x0, minus, x1)
+        ) / (2 * step)
+    return jacobian
 
 
 def product_covariance(
@@ -1003,12 +1021,13 @@ class TestCovarianceHandling:
 
     def test_constructor_interpolates_full_covariance(self):
         nm = np.array([500., 512., 524., 536., 548., 560., 572., 584., 596.])
+        values = np.linspace(1., 2., nm.size)
         covariance = correlated_covariance(nm.size)
         with warnings.catch_warnings():
             warnings.simplefilter('error', ErasingCorrelationsWarning)
-            obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
+            obj = ac.Spectrum(nm, values, covariance)
 
-        operator = interpolation_matrix(nm, obj.wavelength_nm, obj.nm_step)
+        operator = _finite_difference_jacobian(nm, values, obj.wavelength_nm)
         expected = propagate_covariance(covariance, operator)
         covariance = obj.covariance_matrix
         assert covariance is not None
@@ -1197,10 +1216,11 @@ class TestCovarianceHandling:
 
     def test_constructor_interpolation_of_standard_deviation_uses_variances(self):
         nm = np.array([500., 512., 524., 536., 548., 560., 572., 584., 596.])
+        values = np.linspace(1., 2., nm.size)
         std = np.linspace(0.1, 0.2, nm.size)
-        obj = ac.Spectrum(nm, np.ones(nm.size), std)
+        obj = ac.Spectrum(nm, values, std)
 
-        operator = interpolation_matrix(nm, obj.wavelength_nm, obj.nm_step)
+        operator = _finite_difference_jacobian(nm, values, obj.wavelength_nm)
         expected = np.sqrt(np.diag(
             propagate_covariance(
                 Uncertainty.from_standard_deviation(std).covariance_matrix,

@@ -10,7 +10,7 @@ def test_photometry_and_reconstruction():
     spectrum = ac.Spectrum([400, 500, 600, 700], [1, 2, 3, 4])
     bessell_V = ac.Filter.get('Generic/Bessell.V')
     flux, flux_error = ac.get_photometry(spectrum, bessell_V)
-    assert flux == pytest.approx(2.5167967171270256)
+    assert flux == pytest.approx(2.495291128523923)
     assert flux_error is None
 
     bessell_BVR = ac.FilterSet.get(
@@ -22,7 +22,7 @@ def test_photometry_and_reconstruction():
     sloan_gr = ac.FilterSet.get('SLOAN/SDSS.g', 'SLOAN/SDSS.r')
     photospectrum_gr = ac.get_photometry(photospectrum_BVR, sloan_gr)
     np.testing.assert_allclose(
-        photospectrum_gr.spectral_dist, [1.236852, 2.713022], rtol=0.001
+        photospectrum_gr.spectral_dist, [1.23481909, 2.71361204], rtol=0.001
     )
 
     reconstructed = ac.get_spectrometry(
@@ -50,11 +50,11 @@ def test_true_color_estimation():
     rgb, uncertainty = color.render()
     assert uncertainty is not None
     np.testing.assert_allclose(
-        rgb, [1.0, 0.969620571146, 0.924210199371], rtol=1e-6
+        rgb, [1.0, 0.9685702742164547, 0.9218691967815317], rtol=1e-6
     )
     np.testing.assert_allclose(
         uncertainty.standard_deviation,
-        [0.008126852744, 0.01067020282, 0.009706936377],
+        [0.008125208045, 0.010676616229, 0.009689199197],
         rtol=1e-6,
     )
 

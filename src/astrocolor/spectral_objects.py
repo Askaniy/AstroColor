@@ -13,11 +13,12 @@ import numpy as np
 import numpy.typing as npt
 
 from .auxiliary import (
+    agglomerate,
     extrapolating,
     grid_endpoints_preprocessing,
     integrate,
-    interpolate,
-    interpolation_matrix,
+    interpolation_values,
+    interpolation_weights,
     is_diagonal,
     spectral_binning,
     spectral_binning_operator,
@@ -121,7 +122,10 @@ class SpectralObject(SpectralAxisObject):
     ) -> None:
         """
         Creates a SpectralObject from arrays of wavelength, brightness and (optionally) uncertainty.
-        Performs checks for data type and uniformity; interpolates and extrapolates if it is needed.
+        Performs checks for data type and uniformity; resamples onto a uniform
+        grid. Adjacent samples closer than half the grid step are merged before
+        interpolation; the output range follows the merged endpoints. Extending
+        to a wider requested range is deferred to `get_spectrometry()`.
 
         Args:
         - `wavelength_nm` (ArrayLike): list of wavelengths in nanometers on an arbitrary grid
@@ -227,11 +231,63 @@ class SpectralObject(SpectralAxisObject):
             else:
                 nm_uniform = self.uniform_grid(nm_0, nm_1)
                 if diff.mean() >= self.nm_step:
-                    # Option 1: loose spectral grid, increasing resolution
-                    if uncertainty_obj is not None:
-                        operator = interpolation_matrix(nm, nm_uniform, nm_step)
-                        uncertainty_obj = uncertainty_obj.propagate(operator)
-                    sd = interpolate(nm, sd, nm_uniform, nm_step)
+                    # Option 1: loose spectral grid. Merge adjacent samples
+                    # while their separation is below half the output step.
+                    # This handles a short segment anywhere in the spectrum,
+                    # including the edges.
+                    agglomerated = agglomerate(
+                        nm, sd, self.nm_step / 2,
+                        with_matrix=uncertainty_obj is not None,
+                    )
+                    nm_uniform = self.uniform_grid(
+                        float(cast(float, agglomerated.wavelength_nm[0])),
+                        float(cast(float, agglomerated.wavelength_nm[-1])),
+                    )
+                    if uncertainty_obj is None:
+                        sd = interpolation_values(
+                            agglomerated.wavelength_nm,
+                            agglomerated.spectral_dist,
+                            nm_uniform,
+                        )
+                    else:
+                        left, right, weight_left, weight_right = interpolation_weights(
+                            agglomerated.wavelength_nm,
+                            agglomerated.spectral_dist,
+                            nm_uniform,
+                        )
+                        if sd.ndim == 1:
+                            # Perf: one dense operator handles both merging and
+                            # interpolation, avoiding an intermediate full
+                            # covariance and a second propagation pass for the
+                            # common 1D case.
+                            sd = (
+                                weight_left * agglomerated.spectral_dist[left]
+                                + weight_right * agglomerated.spectral_dist[right]
+                            )
+                            interpolation = np.zeros(
+                                (nm_uniform.size, agglomerated.spectral_dist.size),
+                                dtype=np.float64,
+                            )
+                            rows = np.arange(nm_uniform.size)
+                            interpolation[rows, left] = weight_left
+                            interpolation[rows, right] = weight_right
+                            if agglomerated.merge_matrix is not None:
+                                interpolation = interpolation @ agglomerated.merge_matrix.toarray()
+                            uncertainty_obj = uncertainty_obj.propagate(interpolation)
+                        else:
+                            # Spatial data: the merge matrix is common to all
+                            # pixels, while interpolation weights vary per pixel.
+                            sd = (
+                                weight_left * agglomerated.spectral_dist[left]
+                                + weight_right * agglomerated.spectral_dist[right]
+                            )
+                            if agglomerated.merge_matrix is not None:
+                                uncertainty_obj = uncertainty_obj.propagate(
+                                    agglomerated.merge_matrix
+                                )
+                            uncertainty_obj = uncertainty_obj.propagate_pairwise(
+                                left, right, weight_left, weight_right, self.name
+                            )
                 elif nm[-1] - nm[0] < 2 * nm_step:
                     # Option 2: a very narrow spectrum
                     template = self.monochromatic(cast(float, np.average(nm, weights=sd)))

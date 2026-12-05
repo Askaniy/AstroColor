@@ -2,10 +2,16 @@ import warnings
 from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
-from astrocolor.errors import NonFiniteValuesWarning, SpectralAxisWarning
+from astrocolor.auxiliary import agglomerate, interpolate, trapezoid_weights
+from astrocolor.errors import (
+    LowOverlapWarning,
+    NonFiniteValuesWarning,
+    SpectralAxisWarning,
+)
 
 # === Spectral Objects Creation & Properties Tests ===
 
@@ -89,6 +95,230 @@ class TestSpectrum:
         # Apparent bolometric magnitude zero point = 2.518021002e-8 W/m², according to IAU 2015 Resolution B2
         # https://arxiv.org/abs/1510.06262
         np.testing.assert_allclose(vega_calspec.integrate(), 3.0417e-08, rtol=0.001)
+
+
+class TestLogLogResampling:
+    """ Log-log interpolation/extrapolation and the Martins2018 Model B edge case. """
+
+    # Traced spectrum of Martins2018 Model B for HD 76700 b:
+    # eight points with nearly coincident pairs at both ends.
+    # Agglomeration merges those pairs before interpolation, so the
+    # 390 and 520 nm grid endpoints extrapolate from stable groups
+    # instead of from a sub-step segment.
+    MODEL_B_NM: npt.NDArray[np.float64] = np.array([
+        393.9297335721586, 394.00454685065347, 394.0248663774986,
+        426.88257607679196, 427.06441702767916, 466.00302807465806,
+        515.4475856283775, 515.4836099335585,
+    ])
+    MODEL_B_SD: npt.NDArray[np.float64] = np.array([
+        0.7219405639805258, 0.7451257503518456, 0.6986346729301893,
+        0.6287516809469132, 0.6122131853169979, 0.43944127199144284,
+        0.1350937620543198, 0.14984913558412322,
+    ])
+
+    def test_model_b_constructor_does_not_amplify_edges(self):
+        spectrum = ac.Spectrum(self.MODEL_B_NM, self.MODEL_B_SD, name='HD 76700 b B')
+        assert spectrum.wavelength_nm[0] == 390
+        assert spectrum.wavelength_nm[-1] == 520
+        assert np.all(np.isfinite(spectrum.spectral_dist))
+        assert np.all(spectrum.spectral_dist >= 0.)
+        assert spectrum.spectral_dist.max() < 0.75
+
+    def test_model_b_visible_extrapolation_stays_physical(self):
+        spectrum = ac.Spectrum(self.MODEL_B_NM, self.MODEL_B_SD, name='HD 76700 b B')
+        wide = ac.get_spectrometry(
+            spectrum, ac.visible_range, clip=True, overlap='extrapolate'
+        )
+        values = wide.spectral_dist
+        nm = wide.wavelength_nm
+        assert np.all(np.isfinite(values))
+        assert np.all(values >= 0.)
+        assert values.max() < 0.85
+        assert values[nm == 520] < 0.2
+        assert values[nm == 555] < 0.1
+        assert values[nm == 780] < 0.01
+
+    def test_log_log_resampling_preserves_a_power_law(self):
+        nm = np.array([400., 450., 500., 550., 600.])
+        values = (nm / 500.) ** -4
+        spectrum = ac.Spectrum(nm, values)
+        np.testing.assert_allclose(
+            spectrum.spectral_dist,
+            (spectrum.wavelength_nm / 500.) ** -4,
+            rtol=1e-12,
+        )
+        wide = ac.get_spectrometry(
+            spectrum, np.arange(380., 781., 5.), clip=True, overlap='extrapolate'
+        )
+        np.testing.assert_allclose(
+            wide.spectral_dist,
+            (wide.wavelength_nm / 500.) ** -4,
+            rtol=1e-10,
+        )
+
+    def test_log_log_jacobian_matches_finite_difference(self):
+        nm = np.array([400., 500.])
+        values = np.array([1., 100.])
+        std = np.array([0.01, 0.01])
+        spectrum = ac.Spectrum(nm, values, std)
+        index = list(spectrum.wavelength_nm).index(450)
+        step = 1e-6
+        jacobian: list[float] = []
+        for position in range(2):
+            plus = values.copy()
+            minus = values.copy()
+            plus[position] += step
+            minus[position] -= step
+            jacobian.append(float(
+                (interpolate(nm, plus, np.array([450.]))[0]  # pyright: ignore[reportAny]
+                 - interpolate(nm, minus, np.array([450.]))[0]) / (2 * step)
+            ))
+        expected = float(np.sqrt(sum((j * std[0])**2 for j in jacobian)))  # pyright: ignore[reportAny]
+        assert spectrum.standard_deviation is not None
+        assert spectrum.standard_deviation[index] == pytest.approx(expected, rel=1e-9)
+        assert spectrum.uncertainty is not None
+        assert spectrum.uncertainty.is_covariance
+
+    def test_non_positive_values_use_the_linear_fallback(self):
+        nm = np.array([400., 500.])
+        value = interpolate(nm, np.array([-1., 1.]), np.array([450.]))
+        np.testing.assert_allclose(value, [0.])
+
+    def test_bad_pair_straddling_a_grid_node_does_not_amplify_the_tail(self):
+        nm = np.array([
+            400., 410., 420., 430., 440., 450., 460.,
+            470., 480., 490., 500., 510., 514.999, 515.001,
+        ])
+        values = np.ones(nm.size)
+        values[-1] = 3.
+        spectrum = ac.Spectrum(nm, values)
+        assert spectrum.wavelength_nm[-1] == 515
+        wide = ac.get_spectrometry(
+            spectrum, ac.visible_range, clip=True, overlap='extrapolate'
+        )
+        assert np.all(np.isfinite(wide.spectral_dist))
+        assert wide.spectral_dist.max() < 2.
+        index_780 = list(wide.wavelength_nm).index(780)
+        at_780 = float(wide.spectral_dist[index_780])  # pyright: ignore[reportAny]
+        assert at_780 < 1.1
+
+    def test_valid_edge_data_are_not_discarded(self):
+        spectrum = ac.Spectrum([400.1, 500.1], [1., 2.])
+        assert spectrum.wavelength_nm[0] == 400
+        assert spectrum.wavelength_nm[-1] == 505
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', LowOverlapWarning)
+            result = ac.get_spectrometry(spectrum, [400, 500])
+        assert result.wavelength_nm[0] == 400
+
+
+class TestAgglomeration:
+    """ Weighted merging of short spectral segments. """
+
+    def test_merge_preserves_mass_and_wavelength_moment(self):
+        nm = np.array([400., 410., 420., 450., 499.9, 500., 500.1, 510., 520.])
+        values = np.array([1.5625, 1.352, 1.131, 1.004, 1.001, 3., 0.999, 1., 0.9])
+        result = agglomerate(nm, values, 2.5)
+        matrix = result.merge_matrix
+        assert matrix is not None
+        np.testing.assert_allclose(np.asarray(matrix.sum(axis=1)).ravel(), 1.)
+        np.testing.assert_allclose(matrix @ values, result.spectral_dist)
+        assert matrix.nnz == nm.size
+        assert np.all(np.diff(result.wavelength_nm) >= 2.5) or result.wavelength_nm.size == 2
+        original_weights = trapezoid_weights(nm)
+        np.testing.assert_allclose(
+            np.sum(result.group_mass * result.spectral_dist),
+            np.sum(original_weights * values),
+        )
+        np.testing.assert_allclose(
+            np.sum(result.group_mass * result.wavelength_nm),
+            np.sum(original_weights * nm),
+        )
+
+    def test_stale_heap_entries_are_ignored(self):
+        nm = np.array([0., 2.45, 2.55, 102.55])
+        values = np.ones(nm.size)
+        result = agglomerate(nm, values, 2.5)
+        assert result.wavelength_nm.size == 3
+        weights = trapezoid_weights(nm)
+        expected_centroid = float(cast(
+            float,
+            (weights[1] * nm[1] + weights[2] * nm[2])
+            / (weights[1] + weights[2]),
+        ))
+        np.testing.assert_allclose(
+            result.wavelength_nm,
+            [nm[0], expected_centroid, nm[-1]],
+        )
+
+    def test_clean_grid_is_returned_unchanged(self):
+        nm = np.array([400., 450., 500., 550.])
+        values = np.array([1., 2., 3., 4.])
+        result = agglomerate(nm, values, 2.5)
+        assert result.merge_matrix is None
+        np.testing.assert_array_equal(result.wavelength_nm, nm)
+        np.testing.assert_array_equal(result.spectral_dist, values)
+
+    def test_interior_short_pair_does_not_amplify(self):
+        nm = np.array([
+            400., 410., 420., 430., 440., 450.,
+            470., 499.9, 500., 500.1, 510., 520.,
+        ])
+        values = np.ones(nm.size)
+        values[8] = 3.
+        spectrum = ac.Spectrum(nm, values)
+        at_500 = float(spectrum.spectral_dist[list(spectrum.wavelength_nm).index(500)])  # pyright: ignore[reportAny]
+        assert at_500 < 1.1
+        assert spectrum.spectral_dist.max() < 1.1
+
+    def test_merged_uncertainty_matches_finite_difference(self):
+        nm = np.array([
+            400., 410., 420., 430., 440., 450.,
+            470., 499.9, 500., 500.1, 510., 520.,
+        ])
+        values = np.ones(nm.size)
+        values[8] = 3.
+        std = np.full(nm.size, 0.01)
+        spectrum = ac.Spectrum(nm, values, std)
+        target = 505
+        index = list(spectrum.wavelength_nm).index(target)
+        step = 1e-6
+        jacobian = np.empty(nm.size)
+        for column in range(nm.size):
+            plus = values.copy()
+            minus = values.copy()
+            plus[column] += step
+            minus[column] -= step
+            plus_spectrum = ac.Spectrum(nm, plus)
+            minus_spectrum = ac.Spectrum(nm, minus)
+            plus_index = list(plus_spectrum.wavelength_nm).index(target)
+            minus_index = list(minus_spectrum.wavelength_nm).index(target)
+            jacobian[column] = (
+                plus_spectrum.spectral_dist[plus_index]
+                - minus_spectrum.spectral_dist[minus_index]
+            ) / (2 * step)
+        expected = float(np.sqrt(np.sum((jacobian * std) ** 2)))  # pyright: ignore[reportAny]
+        assert spectrum.standard_deviation is not None
+        actual = float(spectrum.standard_deviation[index])  # pyright: ignore[reportAny]
+        assert actual == pytest.approx(expected, rel=1e-8)
+
+    def test_spatial_uncertainty_keeps_shape(self):
+        nm = np.array([400., 450., 499.9, 500., 500.1, 550., 600.])
+        values = np.repeat((nm / 500.) ** -2, 2).reshape(nm.size, 2)
+        std = np.full(values.shape, 0.01)
+        spectrum = ac.SpectralSet(nm, values, std)
+        assert spectrum.spectral_dist.shape[1] == 2
+        assert spectrum.standard_deviation is not None
+        assert spectrum.standard_deviation.shape == spectrum.spectral_dist.shape
+        assert np.all(np.isfinite(spectrum.standard_deviation))
+        with ac.Config.override(ignore_uncertainty_for_cubes=False):
+            cube_values = np.repeat(values[:, :, np.newaxis], 2, axis=2)
+            cube_std = np.full(cube_values.shape, 0.01)
+            cube = ac.SpectralCube(nm, cube_values, cube_std)
+        assert cube.spectral_dist.shape[1:] == (2, 2)
+        assert cube.standard_deviation is not None
+        assert cube.standard_deviation.shape == cube.spectral_dist.shape
+        assert np.all(np.isfinite(cube.standard_deviation))
 
 
 class TestNonFiniteValues:

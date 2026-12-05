@@ -24,6 +24,60 @@ def values_2d(nm: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
 
 
 @pytest.fixture(scope='session')
+def nm_sparse() -> npt.NDArray[np.floating]:
+    return np.array([400., 420., 450., 490., 530., 580., 640., 700.])
+
+
+@pytest.fixture(scope='session')
+def sparse_values(nm_sparse: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return np.linspace(1., 2., nm_sparse.size)
+
+
+@pytest.fixture(scope='session')
+def sparse_cube(sparse_values: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    cube = np.repeat(sparse_values[:, np.newaxis, np.newaxis], 50, axis=1)
+    return np.repeat(cube, 50, axis=2)
+
+
+@pytest.fixture(scope='session')
+def nm_clustered() -> npt.NDArray[np.floating]:
+    return np.array([400., 420., 450., 490., 499.9, 500., 500.1, 530., 580., 640., 700.])
+
+
+@pytest.fixture(scope='session')
+def clustered_values(nm_clustered: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return np.linspace(1., 2., nm_clustered.size)
+
+
+@pytest.fixture(scope='session')
+def clustered_cube(clustered_values: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    cube = np.repeat(clustered_values[:, np.newaxis, np.newaxis], 50, axis=1)
+    return np.repeat(cube, 50, axis=2)
+
+
+@pytest.fixture(scope='session')
+def nm_covariance_cluster() -> npt.NDArray[np.floating]:
+    """ 100 points with one short cluster, so the sparse path merges and interpolates. """
+    base = np.linspace(400., 900., 90)
+    cluster = 500. + 0.01 * np.arange(10.)
+    return np.sort(np.concatenate((base, cluster)))
+
+
+@pytest.fixture(scope='session')
+def covariance_cluster_values(
+    nm_covariance_cluster: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    return (nm_covariance_cluster / 500.) ** -2
+
+
+@pytest.fixture(scope='session')
+def covariance_cluster_std(
+    nm_covariance_cluster: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    return np.full(nm_covariance_cluster.size, 0.01)
+
+
+@pytest.fixture(scope='session')
 def values_cube(
     values_2d: npt.NDArray[np.floating],
 ) -> npt.NDArray[np.floating]:
@@ -83,6 +137,38 @@ def test_spectral_set_construction(
     values_2d: npt.NDArray[np.floating],
 ) -> None:
     benchmark(ac.SpectralSet, nm, values_2d)
+
+
+def test_spectrum_construction_from_sparse_grid(
+    benchmark: BenchmarkFixture,
+    nm_sparse: npt.NDArray[np.floating],
+    sparse_values: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.Spectrum, nm_sparse, sparse_values)
+
+
+def test_spectral_cube_construction_from_sparse_grid(
+    benchmark: BenchmarkFixture,
+    nm_sparse: npt.NDArray[np.floating],
+    sparse_cube: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.SpectralCube, nm_sparse, sparse_cube)
+
+
+def test_spectrum_construction_from_clustered_grid(
+    benchmark: BenchmarkFixture,
+    nm_clustered: npt.NDArray[np.floating],
+    clustered_values: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.Spectrum, nm_clustered, clustered_values)
+
+
+def test_spectral_cube_construction_from_clustered_grid(
+    benchmark: BenchmarkFixture,
+    nm_clustered: npt.NDArray[np.floating],
+    clustered_cube: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.SpectralCube, nm_clustered, clustered_cube)
 
 
 def test_spectral_cube_construction(
@@ -168,3 +254,21 @@ def test_normalize_spectral_set(
     spectral_set: ac.SpectralSet,
 ) -> None:
     benchmark(spectral_set.normalized)
+
+@pytest.mark.parametrize('kind', ['spectrum', 'spectral_set'])
+def test_sparse_uncertainty_construction_1d_vs_spatial(
+    benchmark: BenchmarkFixture,
+    kind: str,
+    nm_covariance_cluster: npt.NDArray[np.floating],
+    covariance_cluster_values: npt.NDArray[np.floating],
+    covariance_cluster_std: npt.NDArray[np.floating],
+) -> None:
+    if kind == 'spectrum':
+        benchmark(ac.Spectrum, nm_covariance_cluster, covariance_cluster_values, covariance_cluster_std)
+    else:
+        benchmark(
+            ac.SpectralSet,
+            nm_covariance_cluster,
+            covariance_cluster_values[:, np.newaxis],
+            covariance_cluster_std[:, np.newaxis],
+        )

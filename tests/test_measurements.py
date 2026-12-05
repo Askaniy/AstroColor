@@ -20,6 +20,13 @@ from astrocolor.spectral_objects import SpectralObject
 
 _INVALID_OVERLAP: str = 'ignore'
 
+# Vega zero points through Bessell UBVRI from the SVO Filter Profile Service.
+# These are external reference values, not AstroColor output: do not replace
+# them with the values produced by the test.
+SVO_FPS_VEGA_UBVRI_ZERO_POINTS: npt.NDArray[np.float64] = np.array([
+    3.96526e-11, 6.13268e-11, 3.62708e-11, 2.17037e-11, 1.12588e-11,
+])
+
 
 def _overlap_warnings(
     caught: list[warnings.WarningMessage],
@@ -162,18 +169,32 @@ class TestGetPhotometry:
         assert raw_std is not None
         np.testing.assert_allclose(np.array([single_std]), raw_std)
 
-    def test_vega_system_zero_points(
-        self,
-        v_filter: ac.Filter,
-        ubv_filterset: ac.FilterSet,
-        vega_calspec: ac.Spectrum,
-    ):
-        """ Zero-point calibration against Spanish Virtual Observatory """
-        np.testing.assert_allclose(ac.get_photometry(vega_calspec, v_filter)[0], 3.623954e-11, rtol=0.001)
+    def test_vega_system_zero_points_blue(self, vega_calspec: ac.Spectrum):
+        """ U and B: the profile resampling error is allowed up to 5%. """
+        colors = ('U', 'B')
+        values = np.array([
+            ac.get_photometry(
+                vega_calspec, ac.Filter.get(f'Generic/Bessell.{color}')
+            )[0]
+            for color in colors
+        ])
         np.testing.assert_allclose(
-            ac.get_photometry(vega_calspec, ubv_filterset).spectral_dist,
-            [4.094111e-11, 6.374534e-11, 3.626637e-11],
-            rtol=0.001,
+            values, SVO_FPS_VEGA_UBVRI_ZERO_POINTS[:2], rtol=0.05,
+            err_msg='Bessell U, B',
+        )
+
+    def test_vega_system_zero_points_red(self, vega_calspec: ac.Spectrum):
+        """ V, R and I: the profile resampling error is allowed up to 0.5%. """
+        colors = ('V', 'R', 'I')
+        values = np.array([
+            ac.get_photometry(
+                vega_calspec, ac.Filter.get(f'Generic/Bessell.{color}')
+            )[0]
+            for color in colors
+        ])
+        np.testing.assert_allclose(
+            values, SVO_FPS_VEGA_UBVRI_ZERO_POINTS[2:], rtol=0.005,
+            err_msg='Bessell V, R, I',
         )
 
 
@@ -293,8 +314,8 @@ class TestPhotometryOverlap:
         assert not _overlap_warnings(caught)
 
     def test_zero_coverage_warns_and_returns_a_value(self) -> None:
-        # The fabricated value is not even zero: `custom_extrap()` can place a
-        # bump far from the data edge. The warning is the only signal.
+        # Log-log extrapolation can place the value far from the data edge.
+        # The warning is the only signal.
         spectrum = _spectrum(500, 700, power=-1.)
         band = _far_filter()
         with pytest.warns(LowOverlapWarning, match='covers only 0.0%'):

@@ -5,15 +5,14 @@ Includes uniform grids, integration, interpolation and extrapolation,
 resampling, redshift conversions, and database value parsing.
 """
 
+import heapq
 from collections.abc import Iterable, Mapping, Sequence
 from math import ceil, sqrt
-from typing import Literal, cast, overload
+from typing import Literal, NamedTuple, cast, overload
 
 import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix
-
-from .errors import UnsupportedDimensionError
 
 # ------------ Core Section ------------
 
@@ -100,11 +99,6 @@ def integrate(
     else:
         sum = cast(float | npt.NDArray[np.floating], np.sum(array, axis=0)) # rectangle method
     return sum * step
-
-def is_smooth(array: npt.NDArray[np.floating]) -> bool:
-    """ Checks that the second derivative keeps a constant sign, a simple smoothness criterion. """
-    diff2 = np.diff(np.diff(array, axis=0), axis=0)
-    return bool(np.all(diff2 <= 0) | np.all(diff2 >= 0))
 
 def _spectral_binning_edges(
     nm0: npt.NDArray[np.integer | np.floating],
@@ -512,80 +506,317 @@ def smoothness_matrix(
                 raise ValueError(f'Order {order} of smoothness matrix is not supported.')
     return matrix
 
-def subdivide2x(
-    array0: npt.NDArray[np.integer | np.floating]
-) -> npt.NDArray[np.floating]:
-    """ Expands the array along the first axis by half """
-    new_length = 2 * cast(int, array0.shape[0]) - 1
-    new_dtype = np.float64 if np.issubdtype(array0.dtype, np.integer) else array0.dtype
-    match array0.ndim:
-        case 1:
-            array1 = np.empty(new_length, dtype=new_dtype)
-        case 2: # spectral set processing
-            array1 = np.empty((new_length, array0.shape[1]), dtype=new_dtype)
-        case 3: # spectral cube processing
-            array1 = np.empty((new_length, array0.shape[1], array0.shape[2]), dtype=new_dtype)
-        case _:
-            raise UnsupportedDimensionError(array0.ndim)
-    array1[0::2] = array0.astype(new_dtype)
-    array1[1::2] = (array0[:-1] + array0[1:]) * 0.5
-    return array1
+class AgglomeratedGrid(NamedTuple):
+    """ A grid after adjacent short segments have been merged. """
 
-def custom_interp(
-    array0: npt.NDArray[np.floating],
-    k: int = 16
+    wavelength_nm: npt.NDArray[np.floating]
+    spectral_dist: npt.NDArray[np.floating]
+    group_mass: npt.NDArray[np.floating]
+    merge_matrix: csr_matrix | None
+
+
+def trapezoid_weights(x: npt.NDArray[np.integer | np.floating]) -> npt.NDArray[np.floating]:
+    """ Returns composite-trapezoid quadrature weights for the samples `x`. """
+    x_f = np.asarray(x, dtype=np.float64)
+    if x_f.size < 2:
+        raise ValueError('At least two points are needed for trapezoid weights')
+    weights = np.empty(x_f.size, dtype=np.float64)
+    weights[0] = 0.5 * (x_f[1] - x_f[0])
+    weights[-1] = 0.5 * (x_f[-1] - x_f[-2])
+    if x_f.size > 2:
+        weights[1:-1] = 0.5 * (x_f[2:] - x_f[:-2])
+    return weights
+
+
+def agglomerate(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    threshold: float,
+    with_matrix: bool = True,
+) -> AgglomeratedGrid:
+    """
+    Merges the shortest adjacent pairs until every gap reaches `threshold`,
+    or until only two nodes remain.
+
+    A merge preserves the quadrature mass and the first moment of the
+    wavelength grid:
+
+        W = w_left + w_right
+        x_new = (w_left*x_left + w_right*x_right) / W
+        y_new = (w_left*y_left + w_right*y_right) / W
+
+    `x` must be sorted. The merge is defined by wavelengths only, so one
+    sparse matrix applies to every spatial pixel:
+    `merged_y = merge_matrix @ y`. Each row contains the original quadrature
+    weights normalized by the final group weight. The matrix has exactly one
+    non-zero per original point.
+    """
+    if threshold <= 0:
+        raise ValueError('Agglomeration threshold must be positive')
+
+    # Work on private copies: x_f is also used as mutable linked-list storage.
+    x_f = np.array(x, dtype=np.float64, copy=True)
+    y_f = np.array(y, dtype=np.float64, copy=True)
+    n = x_f.size
+    if n < 2:
+        return AgglomeratedGrid(x_f, y_f, np.ones(n), None)
+
+    # Perf: grids without short segments return before the heap and linked-list
+    # structures are built; this is the common path for clean loose grids.
+    weights = trapezoid_weights(x_f)
+    if np.all(np.diff(x_f) >= threshold):
+        return AgglomeratedGrid(x_f, y_f, weights, None)
+
+    # Perf: active groups are contiguous intervals of the original samples.
+    # Storing their bounds is enough for the merge matrix: the final matrix
+    # has exactly n non-zeros, so cube construction does not allocate n x n.
+    base_weights = weights.copy() if with_matrix else None
+    group_start = np.arange(n)
+    group_end = np.arange(n) + 1
+
+    # Perf: a heap finds the shortest gap in O(log n), while the linked arrays
+    # make unlinking and neighbor updates O(1). Each heap entry carries the
+    # node versions so stale distances are rejected instead of merged.
+    previous = np.arange(n) - 1
+    following = np.arange(n) + 1
+    previous[0] = -1
+    following[-1] = -1
+    alive = np.ones(n, dtype=bool)
+    versions = np.zeros(n, dtype=np.intp)
+    remaining = n
+    heap: list[tuple[float, int, int, int, int]] = [
+        (
+            float(cast(float, x_f[index + 1] - x_f[index])),
+            index, index + 1, 0, 0,
+        )
+        for index in range(n - 1)
+    ]
+    heapq.heapify(heap)
+    merged = False
+
+    while heap and remaining > 2:
+        distance, left, right, left_version, right_version = heapq.heappop(heap)
+
+        # A node changes only when it absorbs a neighbor. Matching versions
+        # and links prove that this entry still describes the current pair.
+        if (
+            not alive[left]
+            or not alive[right]
+            or following[left] != right
+            or versions[left] != left_version
+            or versions[right] != right_version
+        ):
+            continue
+        if distance >= threshold:
+            break
+
+        # Merge right into left, preserving quadrature mass and the x centroid.
+        left_weight = cast(float, weights[left])
+        right_weight = cast(float, weights[right])
+        total_weight = left_weight + right_weight
+        x_f[left] = (left_weight * x_f[left] + right_weight * x_f[right]) / total_weight
+        y_f[left] = (left_weight * y_f[left] + right_weight * y_f[right]) / total_weight
+        weights[left] = total_weight
+
+        # The absorbed group extends the left group's contiguous interval.
+        group_end[left] = group_end[right]
+        versions[left] += 1
+
+        # Unlink right and push the two gaps that now touch left.
+        alive[right] = False
+        remaining -= 1
+        merged = True
+        after = int(cast(int, following[right]))
+        following[left] = after
+        if after != -1:
+            previous[after] = left
+        before = int(cast(int, previous[left]))
+        if before != -1:
+            heapq.heappush(heap, (
+                float(cast(float, x_f[left] - x_f[before])),
+                before, left, versions[before], versions[left],
+            ))
+        if after != -1:
+            heapq.heappush(heap, (
+                float(cast(float, x_f[after] - x_f[left])),
+                left, after, versions[left], versions[after],
+            ))
+
+    keep = np.flatnonzero(alive)
+
+    # Perf: emit one CSR row per merged group, containing only that group's
+    # original samples. Memory stays O(n), not O(n^2), even for spectral cubes.
+    matrix = None
+    if base_weights is not None and merged:
+        lengths = group_end[keep] - group_start[keep]
+        group_id = np.repeat(np.arange(keep.size), lengths)
+        group_mass = weights[keep]
+        data = base_weights / np.asarray(group_mass[group_id], dtype=np.float64)
+        matrix = csr_matrix(
+            (data, (group_id, np.arange(n))),
+            shape=(keep.size, n),
+        )
+
+    return AgglomeratedGrid(x_f[keep], y_f[keep], weights[keep], matrix)
+
+
+def _interpolation_geometry(
+    x0: npt.NDArray[np.integer | np.floating],
+    x1: npt.NDArray[np.integer | np.floating]
+) -> tuple[
+    npt.NDArray[np.integer],
+    npt.NDArray[np.integer],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.bool_],
+]:
+    """
+    Returns the bracketing segment of every `x1` point and both interpolation
+    fractions: linear in `x` and linear in `log(x)`.
+    """
+    x0_f = np.asarray(x0, dtype=np.float64)
+    x1_f = np.atleast_1d(np.asarray(x1, dtype=np.float64))
+    n = x0_f.size
+    if n < 2:
+        raise ValueError('x0 must contain at least 2 elements for interpolation')
+    segment = np.searchsorted(x0_f, x1_f, side='right')
+    left = np.clip(segment - 1, 0, n - 2)
+    right = left + 1
+    x_left = x0_f[left]
+    x_right = x0_f[right]
+    dx = x_right - x_left
+    t_linear = cast(
+        npt.NDArray[np.floating],
+        np.where(dx != 0, (x1_f - x_left) / np.where(dx != 0, dx, 1.), 0.),  # pyright: ignore[reportAny]
+    )
+    positive_x = (x_left > 0) & (x_right > 0) & (x1_f > 0)
+    safe_x1 = np.where(positive_x, x1_f, 1.)
+    safe_left = np.where(positive_x, x_left, 1.)
+    safe_right = np.where(positive_x, x_right, 1.)
+    d_ln_x = np.log(safe_right) - np.log(safe_left)
+    t_log = cast(
+        npt.NDArray[np.floating],
+        np.where(
+            positive_x & (d_ln_x != 0),  # pyright: ignore[reportAny]
+            (np.log(safe_x1) - np.log(safe_left)) / np.where(d_ln_x != 0, d_ln_x, 1.),  # pyright: ignore[reportAny]
+            0.,
+        ),
+    )
+    return left, right, t_linear, t_log, positive_x
+
+
+def interpolation_weights(
+    x0: npt.NDArray[np.integer | np.floating],
+    y0: npt.NDArray[np.floating],
+    x1: npt.NDArray[np.integer | np.floating]
+) -> tuple[
+    npt.NDArray[np.integer],
+    npt.NDArray[np.integer],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+]:
+    """
+    Returns the Jacobian of piecewise log-log interpolation.
+
+    For every output point the result contains the two source indices and the
+    weights `(1-t)`/`t` in the log domain. The weights also reproduce the
+    interpolated value directly: `y = w_left * y0[left] + w_right * y0[right]`.
+    This lets values and covariance use exactly the same linearization.
+
+    A segment with non-positive `y` falls back to linear interpolation. An
+    exterior point next to a zero or negative corner stays at that corner.
+    """
+    y0_f = np.asarray(y0, dtype=np.float64)
+    left, right, t_linear, t_log, positive_x = _interpolation_geometry(x0, x1)
+    extra = (1,) * (y0_f.ndim - 1)
+    t_linear_b = t_linear.reshape((-1, *extra))
+    t_log_b = t_log.reshape((-1, *extra))
+    positive_x_b = positive_x.reshape((-1, *extra))
+    y_left = cast(npt.NDArray[np.floating], y0_f[left])
+    y_right = cast(npt.NDArray[np.floating], y0_f[right])
+    positive_y = (y_left > 0) & (y_right > 0)
+    use_log = positive_x_b & positive_y
+    safe_left = np.where(positive_y, y_left, 1.)
+    safe_right = np.where(positive_y, y_right, 1.)
+    ln_left = np.log(safe_left)
+    ln_right = np.log(safe_right)
+    value_log = np.exp(ln_left + t_log_b * (ln_right - ln_left))
+    weight_left_log = (1. - t_log_b) * value_log / safe_left
+    weight_right_log = t_log_b * value_log / safe_right
+    weight_left = cast(
+        npt.NDArray[np.floating],
+        np.where(use_log, weight_left_log, 1. - t_linear_b),
+    )
+    weight_right = cast(
+        npt.NDArray[np.floating],
+        np.where(use_log, weight_right_log, t_linear_b),
+    )
+    # Outside the data, a non-positive corner is a boundary rather than a
+    # point to continue linearly; zero filter edges stay zero.
+    x0_f = np.asarray(x0, dtype=np.float64)
+    x1_f = np.atleast_1d(np.asarray(x1, dtype=np.float64))
+    lower_override = cast(
+        npt.NDArray[np.bool_],
+        (x1_f < x0_f[0]).reshape((-1, *extra)) & (y_left <= 0),  # pyright: ignore[reportAny]
+    )
+    upper_override = cast(
+        npt.NDArray[np.bool_],
+        (x1_f > x0_f[-1]).reshape((-1, *extra)) & (y_right <= 0),  # pyright: ignore[reportAny]
+    )
+    weight_left = cast(npt.NDArray[np.floating], np.where(lower_override, 1., weight_left))
+    weight_right = cast(npt.NDArray[np.floating], np.where(lower_override, 0., weight_right))
+    weight_left = cast(npt.NDArray[np.floating], np.where(upper_override, 0., weight_left))
+    weight_right = cast(npt.NDArray[np.floating], np.where(upper_override, 1., weight_right))
+    return left, right, weight_left, weight_right
+
+
+def interpolation_values(
+    x0: npt.NDArray[np.integer | np.floating],
+    y0: npt.NDArray[np.floating],
+    x1: npt.NDArray[np.integer | np.floating]
 ) -> npt.NDArray[np.floating]:
     """
-    Returns curve or cube values with twice the resolution. Can be used in a loop.
-    Optimal in terms of speed to quality ratio: around 2 times faster than splines in scipy.
+    Returns interpolated values without building the Jacobian.
 
-    Args:
-    - `array0` (NDArray): values to be interpolated in shape (2, N)
-    - `k` (int): lower -> more chaotic, higher -> more linear, best results around 10-20
+    Fully positive data use the compact `linear_interp(log x0, log y0, log x1)`
+    path. Mixed-sign data fall back to `interpolation_weights()`, where the
+    per-pixel linear/log switch is handled.
     """
-    array1 = subdivide2x(array0)
-    match array0.ndim:
-        case 1:
-            zero = np.zeros((1,))
-        case 2: # spectral set processing
-            zero = np.zeros((1, array0.shape[1]))
-        case 3: # spectral cube processing
-            zero = np.zeros((1, array0.shape[1], array0.shape[2]))
-        case _:
-            raise UnsupportedDimensionError(array0.ndim)
-    delta_left = np.concatenate((zero, array0[1:-1] - array0[:-2]))
-    delta_right = np.concatenate((array0[2:] - array0[1:-1], zero))
-    array1[1::2] += (delta_left - delta_right) / k
-    return array1
+    x0_f = np.asarray(x0, dtype=np.float64)
+    y0_f = np.asarray(y0, dtype=np.float64)
+    x1_f = np.atleast_1d(np.asarray(x1, dtype=np.float64))
+    if (
+        np.all(x0_f > 0)
+        and np.all(x1_f > 0)
+        and np.all(y0_f > 0)
+    ):
+        return cast(
+            npt.NDArray[np.floating],
+            np.exp(linear_interp(np.log(x0_f), np.log(y0_f), np.log(x1_f), extrap_mode='linear')),
+        )
+    left, right, weight_left, weight_right = interpolation_weights(x0_f, y0_f, x1_f)
+    return weight_left * y0_f[left] + weight_right * y0_f[right]
+
 
 def interpolate(
     x0: npt.NDArray[np.integer | np.floating],
     y0: npt.NDArray[np.floating],
-    x1: npt.NDArray[np.integer | np.floating],
-    step: float
+    x1: npt.NDArray[np.integer | np.floating]
 ) -> npt.NDArray[np.floating]:
     """
-    Returns interpolated `y0` values on a uniform grid `x0`. Uses enhanced linear interpolation.
-    Combination of `custom_interp` (which returns an uneven mesh) and linear interpolation after it.
-    The chaotic-linearity parameter increases with each iteration to reduce the disadvantages of custom_interp.
-    """
-    for i in range(int(cast(float, np.log2(cast(float, np.diff(x0).max()) / step)))):
-        x0 = subdivide2x(x0)
-        y0 = custom_interp(y0, k=11+i)
-    return linear_interp(x0, y0, x1)
+    Piecewise linear interpolation in log-log coordinates.
 
+    `y = y0 * (x / x0) ** b` on every segment, so positive data stay positive
+    and the shape of a power-law SED is preserved. Values outside `x0` are
+    continued through the first or last segment. A segment with non-positive
+    `x` or `y` falls back to linear interpolation; an exterior point next to a
+    non-positive corner stays at that corner (in particular, zero edges remain
+    zero).
 
-def interpolation_matrix(
-    x0: npt.NDArray[np.integer | np.floating],
-    x1: npt.NDArray[np.integer | np.floating],
-    step: float
-) -> npt.NDArray[np.floating]:
+    `x0` must be sorted and contain at least two points. Works for 1D, 2D and
+    3D brightness arrays; the spectral axis is the first one.
     """
-    Returns the linear operator `A` such that `interpolate(x0, y0, x1, step)`
-    is equal to `A @ y0` for one-dimensional `y0`.
-    """
-    n = len(x0)
-    return interpolate(x0, np.eye(n, dtype=np.float64), x1, step)
+    return interpolation_values(x0, y0, x1)
 
 
 @overload
@@ -630,48 +861,153 @@ def stretch(
         return np.broadcast_to(arr[..., *new_axes], (*arr.shape, *times))
 
 
-def custom_extrap(
-    grid: npt.NDArray[np.integer | np.floating],
-    derivative: float | npt.NDArray[np.floating],
-    corner_x: float,
-    corner_y: npt.NDArray[np.floating]
-) -> npt.NDArray[np.floating]:
+def _robust_log_slope(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    side: Literal['left', 'right'],
+    window: int = 7
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]] | None:
     """
-    Returns an intuitive continuation of the function on the grid using information about the last point.
-    Extrapolation bases on function f(x) = exp( (1-x²)/2 ): f' has extrema of ±1 in (-1, 1) and (1, 1).
-    Therefore, it scales to complement the spectrum more easily than similar functions.
+    Returns the median pairwise log-log slope and its robust standard error.
+
+    The median of all pairwise slopes makes one noisy or nearly coincident
+    pair harmless while keeping the slope tied to the overall edge trend.
+    Both arrays have one value per spatial pixel and are `nan` where no
+    positive pair exists.
     """
-    grid = np.asarray(grid)
-    corner_y = np.asarray(corner_y)
-    if np.all(derivative == 0): # extrapolation by constant
-        return np.broadcast_to(
-            corner_y[np.newaxis, ...],
-            (grid.size, *corner_y.shape),
-        ).copy()
+    x_f = np.asarray(x, dtype=np.float64)
+    y_f = np.asarray(y, dtype=np.float64)
+    size = min(window, x_f.size)
+    if size < 2:
+        return None
+    if side == 'left':
+        x_edge = x_f[:size]
+        y_edge = y_f[:size]
     else:
-        grid = stretch(grid, corner_y.shape)
-        # In-place kernel: for 2D/3D data `result` is large, and the equivalent
-        # one-liner would allocate several full-sized temporaries.
-        # Microbenchmark on a (100, 100) corner: ~2.3 ms -> ~2.0 ms.
-        result = np.abs(derivative) * (grid - corner_x)
-        result /= corner_y
-        result -= np.sign(derivative)
-        result = np.square(result, out=result)
-        result *= -0.5
-        result += 0.5
-        result = np.exp(result, out=result)
-        result *= corner_y
-        return result
+        x_edge = x_f[-size:]
+        y_edge = y_f[-size:]
+    positive_x = x_edge > 0
+    if not np.any(positive_x):
+        return None
+    ln_x = np.log(np.where(positive_x, x_edge, 1.))
+    first, second = np.triu_indices(size, 1)
+    extra = (1,) * (y_f.ndim - 1)
+    y_first = cast(npt.NDArray[np.floating], y_edge[first])
+    y_second = cast(npt.NDArray[np.floating], y_edge[second])
+    positive_first = positive_x[first].reshape((-1, *extra))
+    positive_second = positive_x[second].reshape((-1, *extra))
+    d_ln_x = cast(npt.NDArray[np.floating], (ln_x[second] - ln_x[first]).reshape((-1, *extra)))
+    valid = cast(
+        npt.NDArray[np.bool_],
+        (y_first > 0) & (y_second > 0) & positive_first & positive_second & (d_ln_x != 0),
+    )
+    d_ln_y = np.log(np.where(y_second > 0, y_second, 1.)) - np.log(
+        np.where(y_first > 0, y_first, 1.)
+    )
+    slopes = cast(
+        npt.NDArray[np.floating],
+        np.where(valid, d_ln_y / np.where(d_ln_x != 0, d_ln_x, 1.), np.nan),  # pyright: ignore[reportAny]
+    )
+    masked = np.ma.masked_invalid(slopes)
+    median = np.ma.median(masked, axis=0)
+    slope = np.ma.filled(median, np.nan)
+    mad = np.ma.median(np.ma.abs(masked - median[np.newaxis, ...]), axis=0)  # pyright: ignore[reportAny]
+    count = np.sum(valid, axis=0)
+    # For normal data sigma ~= 1.4826*MAD and the median standard error is
+    # ~= 1.253*sigma/sqrt(n), hence ~= 1.858*MAD/sqrt(n).
+    slope_std = 1.858 * np.ma.filled(mad, np.nan) / np.sqrt(np.maximum(count, 1))
+    slope_std = np.where(count > 1, slope_std, np.nan)
+    return (
+        slope,
+        cast(npt.NDArray[np.floating], slope_std),
+    )
 
-def extrap_std(
-    corner_y: float | npt.NDArray[np.floating],
-    x_arr: npt.NDArray[np.integer | np.floating]
+
+def _loglog_tail(
+    x: npt.NDArray[np.integer | np.floating],
+    y: npt.NDArray[np.floating],
+    x1: npt.NDArray[np.integer | np.floating],
+    side: Literal['left', 'right']
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+    """
+    Continues a positive edge with a robust log-log power law.
+
+    Returns the tail values and the per-point robust slope error. Pixels
+    without a usable positive slope, and non-positive edges, keep the local
+    `interpolate()` behavior (constant or linear fallback).
+    """
+    y_f = np.asarray(y, dtype=np.float64)
+    x1_f = np.atleast_1d(np.asarray(x1, dtype=np.float64))
+
+    # Use the first or last sample as the power-law anchor. The local
+    # interpolation also supplies the fallback for every pixel where the
+    # power law is not applicable.
+    edge_index = -1 if side == 'right' else 0
+    edge_x = float(np.asarray(x, dtype=np.float64)[edge_index])  # pyright: ignore[reportAny]
+    edge_y = cast(npt.NDArray[np.floating], y_f[edge_index])
+    fallback = interpolate(x, y_f, x1_f)
+
+    # A robust slope is estimated from the edge window. Without a positive
+    # anchor or a usable slope, keep the local fallback for the whole tail.
+    statistics = _robust_log_slope(x, y_f, side)
+    if statistics is None or edge_x <= 0:
+        return fallback, None
+    slope, slope_std = statistics
+
+    # Evaluate the power law only where it is well-defined: positive anchor,
+    # finite slope, and positive target wavelength. Safe replacements keep the
+    # logarithm and exponent finite; the final mask still selects the fallback
+    # for every invalid pixel.
+    extra = (1,) * (y_f.ndim - 1)
+    positive = edge_y > 0
+    usable = positive & np.isfinite(slope)
+    safe_edge = cast(npt.NDArray[np.floating], np.where(positive, edge_y, 1.))
+    safe_slope = cast(npt.NDArray[np.floating], np.where(np.isfinite(slope), slope, 0.))
+    safe_x1 = np.where(x1_f > 0, x1_f, edge_x)
+    delta = cast(npt.NDArray[np.floating], np.log(safe_x1 / edge_x).reshape((-1, *extra)))
+    with np.errstate(over='ignore', invalid='ignore'):
+        values = safe_edge * np.exp(safe_slope[np.newaxis, ...] * delta)
+
+    # Overflowed values and non-positive targets are not physical tail points;
+    # use the local interpolation for them instead of returning inf or nan.
+    valid = usable[np.newaxis, ...] & (x1_f > 0).reshape((-1, *extra))
+    valid &= np.isfinite(values)
+    values = cast(npt.NDArray[np.floating], np.where(valid, values, fallback))
+
+    # Broadcast the slope error to the output shape; pixels on the fallback
+    # path carry no power-law slope error.
+    slope_std_b = np.broadcast_to(slope_std[np.newaxis, ...], values.shape)
+    slope_std_b = np.where(valid, slope_std_b, np.nan)
+    return values, cast(npt.NDArray[np.floating], slope_std_b)
+
+
+def _extrapolation_std(
+    std_edge: npt.NDArray[np.floating],
+    y_edge: npt.NDArray[np.floating],
+    y_new: npt.NDArray[np.floating],
+    x_edge: float,
+    x_new: npt.NDArray[np.integer | np.floating],
+    slope_std: npt.NDArray[np.floating] | None = None,
 ) -> npt.NDArray[np.floating]:
-    """ The exponential growth of uncertainty is completely arbitrary and needs to be investigated """
-    return np.multiply.outer(0.05 * (1.01**x_arr - 1), corner_y)
+    """
+    Adds the edge-value and slope terms of the log-log tail uncertainty.
 
+    The edge value contributes `sigma_edge * y_new / y_edge`; an uncertain
+    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. A zero edge stays
+    exactly zero with zero uncertainty; a non-positive edge is continued as a
+    constant and keeps its uncertainty.
+    """
+    ratio = y_new / np.where(y_edge > 0, y_edge, 1.)
+    variance = (std_edge * ratio)**2
+    if slope_std is not None:
+        extra = (1,) * (y_new.ndim - 1)
+        safe_x = np.where(np.asarray(x_new) > 0, x_new, x_edge)
+        delta = np.log(safe_x / x_edge).reshape((-1, *extra))
+        safe_slope_std = np.where(np.isfinite(slope_std), slope_std, 0.)
+        variance += (y_new * delta * safe_slope_std)**2
+    result = np.sqrt(variance)
+    return np.where(y_edge == 0, 0., result)  # pyright: ignore[reportAny]
 
-weights_center_of_mass = 1 - 1 / cast(float, np.sqrt(2))
 
 @overload
 def extrapolating(
@@ -679,8 +1015,7 @@ def extrapolating(
     y: npt.NDArray[np.floating],
     std: npt.NDArray[np.floating] | None,
     x_arr: npt.NDArray[np.integer | np.floating],
-    step: int,
-    avg_steps: int = 20
+    step: int
 ) -> tuple[npt.NDArray[np.integer], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -690,8 +1025,7 @@ def extrapolating(
     y: npt.NDArray[np.floating],
     std: npt.NDArray[np.floating] | None,
     x_arr: npt.NDArray[np.integer | np.floating],
-    step: int,
-    avg_steps: int = 20
+    step: int
 ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -701,8 +1035,7 @@ def extrapolating(
     y: npt.NDArray[np.floating],
     std: npt.NDArray[np.floating] | None,
     x_arr: npt.NDArray[np.integer | np.floating],
-    step: int,
-    avg_steps: int = 20
+    step: int
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -711,120 +1044,76 @@ def extrapolating(
     y: npt.NDArray[np.floating],
     std: npt.NDArray[np.floating] | None,
     x_arr: npt.NDArray[np.integer | np.floating],
-    step: int,
-    avg_steps: int = 20
+    step: int
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     """
-    Defines a (multi-dimensional) curve an intuitive continuation on the `x_arr`, if needed.
-    `avg_steps` is a number of corner curve points to be averaged if the curve is not smooth.
-    Averaging weights on this range grow linearly closer to the edge (from 0 to 1).
-    A zero corner pixel is not extrapolated: independently of the other pixels, it
-    stays zero (most likely it is a filter profile) with zero uncertainty.
-    The exponential growth of uncertainty is completely arbitrary and needs to be investigated.
+    Extends a curve to `x_arr` with a log-log power law on each positive
+    edge. Only the parts outside the existing grid are added.
+
+    A zero edge pixel stays zero with zero uncertainty (most likely it is a
+    filter profile). A non-positive edge is continued as a constant. For a
+    positive edge, the tail follows the robust edge slope and its uncertainty
+    includes the relative edge error and the slope term.
     """
-    spatial_shape = y.shape[1:] # (,) for 1D; (n,) for 2D; (w, h) for 3D
-    std_left = std_right = 0.
-    if std is not None:
-        std_left = cast(npt.NDArray[np.floating], std[0])
-        std_right = cast(npt.NDArray[np.floating], std[-1])
+    x = np.asarray(x)
+    y = np.asarray(y)
+    spatial_shape = y.shape[1:]  # (,) for 1D; (n,) for 2D; (w, h) for 3D
     x_0 = cast(float, x[0])
     x_1 = cast(float, x[-1])
-    y_0 = cast(npt.NDArray[np.floating], y[0])
-    y_1 = cast(npt.NDArray[np.floating], y[-1])
     x_arr_0 = cast(float, x_arr[0])
     x_arr_1 = cast(float, x_arr[-1])
-    if len(x) == 1: # filling with equal-energy spectrum
-        x1 = np.arange(min(x_arr_0, x_0), max(x_arr_1, x_0) + step, step)
-        y1 = np.moveaxis(stretch(cast(npt.NDArray[np.floating], y[0]), x1.size), -1, 0)
+    if len(x) == 1:  # one point: constant continuation
+        x1 = np.arange(min(x_arr_0, x_0), max(x_arr_1, x_0) + step, step, dtype=x.dtype)
+        y_edge = cast(npt.NDArray[np.floating], np.asarray(y[0]))  # pyright: ignore[reportAny]
+        y1 = np.broadcast_to(y_edge, (x1.size, *spatial_shape)).copy()
+        std1 = None
         if std is not None:
-            std = extrap_std(cast(npt.NDArray[np.floating], std[0]), np.abs(x1 - x_0))
-        x = x1
-        y = y1
-    else:
-        # Perf: concatenate blocks once instead of repeated np.append copies.
-        # Extrapolating a 61 x 100 x 100 cube: 19.05 -> 6.47 ms.
-        x_blocks: list[npt.NDArray[np.integer | np.floating]] = []
-        y_blocks: list[npt.NDArray[np.floating]] = []
-        std_blocks: list[npt.NDArray[np.floating]] = []
-        if x_0 > x_arr_0:
-            # Extrapolation to blue
-            std1 = np.empty(0)
-            x1 = np.arange(x_arr_0, x_0, step)
-            zero_corner = cast(npt.NDArray[np.bool_], y_0 == 0)
-            if zero_corner.all():
-                # Corner point is zero -> no extrapolation needed: most likely it's a filter profile
-                y1 = np.zeros((x1.size, *spatial_shape))
-                if std is not None:
-                    std1 = np.zeros((x1.size, *spatial_shape))
-            else:
-                y_arr = y[:avg_steps]
-                if is_smooth(y_arr):
-                    diff = cast(npt.NDArray[np.floating], y[1] - y_0)
-                    corner_y = y_0
-                else:
-                    # Linear weights. Could be more complicated, but there is no need
-                    avg_weights = stretch(np.arange(-avg_steps, 0)[avg_steps-y_arr.shape[0]:], spatial_shape)
-                    diff = np.average(np.diff(y_arr, axis=0), weights=avg_weights[:-1], axis=0)
-                    corner_y = np.average(y_arr, weights=avg_weights, axis=0) - diff * avg_steps * weights_center_of_mass
-                # Zero corner pixels would divide by zero in the kernel. Extrapolate
-                # them from a dummy corner and mask the result afterwards, so a mixed
-                # set or cube has no NaN and no raw RuntimeWarning.
-                safe_corner_y = np.where(zero_corner, 1., corner_y)
-                y1 = custom_extrap(x1, diff/step, x_0, safe_corner_y)
-                if zero_corner.any():
-                    y1[..., zero_corner] = 0.
-                if std is not None:
-                    std1 = std_left + extrap_std(corner_y, np.arange(x_0-x_arr_0, 0, -step) - step)
-                    if zero_corner.any():
-                        std1 = np.where(zero_corner, 0., std1)
+            std_edge = cast(npt.NDArray[np.floating], np.asarray(std[0]))  # pyright: ignore[reportAny]
+            std1 = np.broadcast_to(std_edge, (x1.size, *spatial_shape)).copy()
+            if std1.sum() == 0:
+                std1 = None
+        return x1, y1, std1
+    # Perf: concatenate blocks once instead of repeated np.append copies.
+    x_blocks: list[npt.NDArray[np.integer | np.floating]] = []
+    y_blocks: list[npt.NDArray[np.floating]] = []
+    std_blocks: list[npt.NDArray[np.floating]] = []
+    if x_0 > x_arr_0:
+        # Extrapolation to blue
+        x1 = np.arange(x_arr_0, x_0, step, dtype=x.dtype)
+        if x1.size:
+            y1, slope_std = _loglog_tail(x, y, x1, 'left')
             x_blocks.append(x1)
             y_blocks.append(y1)
             if std is not None:
-                std_blocks.append(std1)
-        x_blocks.append(x)
-        y_blocks.append(y)
-        if std is not None:
-            std_blocks.append(std)
-        if x_1 < x_arr_1:
-            # Extrapolation to red
-            std1 = np.empty(0)
-            x1 = np.arange(x_1, x_arr_1, step) + step
-            zero_corner = cast(npt.NDArray[np.bool_], y_1 == 0)
-            if zero_corner.all():
-                # Corner point is zero -> no extrapolation needed: most likely it's a filter profile
-                y1 = np.zeros((x1.size, *spatial_shape))
-                if std is not None:
-                    std1 = np.zeros((x1.size, *spatial_shape))
-            else:
-                y_arr = y[-avg_steps:]
-                if is_smooth(y_arr):
-                    diff = cast(npt.NDArray[np.floating], y_1 - y[-2])
-                    corner_y = y_1
-                else:
-                    avg_weights = stretch(np.arange(avg_steps)[:y_arr.shape[0]] + 1, spatial_shape)
-                    diff = np.average(np.diff(y_arr, axis=0), weights=avg_weights[1:], axis=0)
-                    corner_y = np.average(y_arr, weights=avg_weights, axis=0) + diff * avg_steps * weights_center_of_mass
-                safe_corner_y = np.where(zero_corner, 1., corner_y)
-                y1 = custom_extrap(x1, diff/step, x_1, safe_corner_y)
-                if zero_corner.any():
-                    y1[..., zero_corner] = 0.
-                if std is not None:
-                    std1 = std_right + extrap_std(corner_y, np.arange(0, x_arr_1-x_1, step))
-                    if zero_corner.any():
-                        std1 = np.where(zero_corner, 0., std1)
+                std_blocks.append(_extrapolation_std(
+                    cast(npt.NDArray[np.floating], np.asarray(std[0])),  # pyright: ignore[reportAny]
+                    cast(npt.NDArray[np.floating], np.asarray(y[0])),  # pyright: ignore[reportAny]
+                    y1, x_0, x1, slope_std,
+                ))
+    x_blocks.append(x)
+    y_blocks.append(y)
+    if std is not None:
+        std_blocks.append(std)
+    if x_1 < x_arr_1:
+        # Extrapolation to red
+        x1 = np.arange(x_1, x_arr_1, step, dtype=x.dtype) + step
+        if x1.size:
+            y1, slope_std = _loglog_tail(x, y, x1, 'right')
             x_blocks.append(x1)
             y_blocks.append(y1)
             if std is not None:
-                std_blocks.append(std1)
-        if len(x_blocks) > 1:
-            x = np.concatenate(x_blocks)
-            y = np.concatenate(y_blocks, axis=0)
-            if std is not None:
-                std = np.concatenate(std_blocks, axis=0)
+                std_blocks.append(_extrapolation_std(
+                    cast(npt.NDArray[np.floating], np.asarray(std[-1])),  # pyright: ignore[reportAny]
+                    cast(npt.NDArray[np.floating], np.asarray(y[-1])),  # pyright: ignore[reportAny]
+                    y1, x_1, x1, slope_std,
+                ))
+    x = np.concatenate(x_blocks)
+    y = np.concatenate(y_blocks, axis=0)
+    if std is not None:
+        std = np.concatenate(std_blocks, axis=0)
     if std is not None and std.sum() == 0:
         std = None
     return x, y, std
-
 
 
 # ------------ Database Processing Section ------------

@@ -41,6 +41,13 @@ def test_filter_edges_extrapolated():
     assert extrapolated_v.spectral_dist[0] == 0.
     assert extrapolated_v.spectral_dist[-1] == 0.
 
+
+def test_filter_keeps_a_valid_non_multiple_edge():
+    profile = ac.Filter([400.1, 410.1], [1., 0.])
+    index = list(profile.wavelength_nm).index(400)
+    assert profile.spectral_dist[index] > 0.
+
+
 def test_filter_set_getitem():
     ubv = ac.FilterSet.get('Generic/Bessell.U', 'Generic/Bessell.B', 'Generic/Bessell.V')
     v = ac.Filter.get('Generic/Bessell.V')

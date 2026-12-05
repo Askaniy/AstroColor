@@ -382,8 +382,8 @@ class Filter(FilterObject, Spectrum):
     ) -> None:
         """
         Creates a `Filter` from arrays of wavelength and transmission profile.
-        Performs checks for data type and uniformity; interpolates and extrapolates if it is needed.
-        An uncertainty cannot be assigned.
+        Performs checks for data type and uniformity; resamples onto a uniform
+        grid and adds zero edges. An uncertainty cannot be assigned.
 
         The profile and its wavelength axis must contain only finite values, and
         the profile must have a positive total integral. Individual negative values
@@ -460,8 +460,8 @@ class FilterSet(FilterObject, SpectralSet):
     ) -> None:
         """
         Creates a `FilterSet` from arrays of wavelength and transmission profile.
-        Performs checks for data type and uniformity; interpolates and extrapolates if it is needed.
-        An uncertainty cannot be assigned.
+        Performs checks for data type and uniformity; resamples onto a uniform
+        grid and adds zero edges. An uncertainty cannot be assigned.
 
         Every column is validated as an individual profile: all wavelength and
         profile values must be finite and each column must have a positive total
