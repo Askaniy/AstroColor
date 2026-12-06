@@ -82,6 +82,8 @@ def _interpolation_geometry(
     x: npt.NDArray[np.integer | np.floating],
     x_new: npt.NDArray[np.integer | np.floating]
 ) -> tuple[
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
     npt.NDArray[np.integer],
     npt.NDArray[np.integer],
     npt.NDArray[np.floating],
@@ -89,8 +91,11 @@ def _interpolation_geometry(
     npt.NDArray[np.bool_],
 ]:
     """
-    Returns the bracketing segment of every `x_new` point and both interpolation
+    Returns normalized axes, bracketing segments and both interpolation
     fractions: linear in `x` and linear in `log(x)`.
+
+    The normalized float axes are returned so callers do not repeat the
+    `asarray`/`atleast_1d` conversions.
     """
     x_f = np.asarray(x, dtype=np.float64)
     x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
@@ -123,7 +128,7 @@ def _interpolation_geometry(
         out=t_log,
         where=cast(npt.NDArray[np.bool_], positive_x & (d_ln_x != 0)),
     )
-    return left, right, t_linear, t_log, positive_x
+    return x_f, x_new_f, left, right, t_linear, t_log, positive_x
 
 def interpolation_weights(
     x: npt.NDArray[np.integer | np.floating],
@@ -151,7 +156,9 @@ def interpolation_weights(
     rejected before any index or weight is computed.
     """
     y_f = np.asarray(y, dtype=np.float64)
-    left, right, t_linear, t_log, positive_x = _interpolation_geometry(x, x_new)
+    x_f, x_new_f, left, right, t_linear, t_log, positive_x = (
+        _interpolation_geometry(x, x_new)
+    )
     extra = (1,) * (y_f.ndim - 1)
     t_linear_b = t_linear.reshape((-1, *extra))
     t_log_b = t_log.reshape((-1, *extra))
@@ -177,8 +184,6 @@ def interpolation_weights(
     )
     # Outside the data, a non-positive corner is a boundary rather than a
     # point to continue linearly; zero filter edges stay zero.
-    x_f = np.asarray(x, dtype=np.float64)
-    x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
     lower_override = cast(
         npt.NDArray[np.bool_],
         (x_new_f < x_f[0]).reshape((-1, *extra)) & (y_left <= 0),  # pyright: ignore[reportAny]
@@ -192,6 +197,32 @@ def interpolation_weights(
     weight_left = cast(npt.NDArray[np.floating], np.where(upper_override, 0., weight_left))
     weight_right = cast(npt.NDArray[np.floating], np.where(upper_override, 1., weight_right))
     return left, right, weight_left, weight_right
+
+def _interpolate_positive(
+    x_f: npt.NDArray[np.floating],
+    y_f: npt.NDArray[np.floating],
+    x_new_f: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    """ Interpolates strictly positive data through the compact log-log path. """
+    return cast(
+        npt.NDArray[np.floating],
+        np.exp(
+            interpolate_linear(
+                np.log(x_f), np.log(y_f), np.log(x_new_f), extrap_mode='linear'
+            )
+        )
+    )
+
+
+def _interpolate_with_weights(
+    x_f: npt.NDArray[np.floating],
+    y_f: npt.NDArray[np.floating],
+    x_new_f: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    """ Interpolates mixed-sign data through explicit per-pixel weights. """
+    left, right, weight_left, weight_right = interpolation_weights(x_f, y_f, x_new_f)
+    return weight_left * y_f[left] + weight_right * y_f[right]
+
 
 def interpolate(
     x: npt.NDArray[np.integer | np.floating],
@@ -222,14 +253,33 @@ def interpolate(
     x_f = np.asarray(x, dtype=np.float64)
     y_f = np.asarray(y, dtype=np.float64)
     x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
-    if (
-        np.all(x_f > 0)
-        and np.all(x_new_f > 0)
-        and np.all(y_f > 0)
-    ):
-        return cast(
-            npt.NDArray[np.floating],
-            np.exp(interpolate_linear(np.log(x_f), np.log(y_f), np.log(x_new_f), extrap_mode='linear')),
-        )
-    left, right, weight_left, weight_right = interpolation_weights(x_f, y_f, x_new_f)
-    return weight_left * y_f[left] + weight_right * y_f[right]
+    if x_f.size < 2:
+        raise ValueError('x must contain at least 2 elements for interpolation')
+    positive_x = bool(np.min(x_f) > 0) and bool(np.all(x_new_f > 0))
+    if not positive_x:
+        return _interpolate_with_weights(x_f, y_f, x_new_f)
+
+    # Perf: positive pixel columns use the compact log-log path; non-positive
+    # ones need the per-pixel linear/log switch. Splitting columns avoids sending
+    # a whole cube through the slower weight path when a single pixel is zero.
+    spatial_shape = y_f.shape[1:]
+    if not spatial_shape:
+        if bool(np.min(y_f) > 0):
+            return _interpolate_positive(x_f, y_f, x_new_f)
+        return _interpolate_with_weights(x_f, y_f, x_new_f)
+    flat = y_f.reshape(cast(int, y_f.shape[0]), -1)
+    if flat.shape[1] == 0:
+        return _interpolate_positive(x_f, y_f, x_new_f)
+    positive_pixels = np.min(flat, axis=0) > 0
+    if np.all(positive_pixels):
+        return _interpolate_positive(x_f, y_f, x_new_f)
+    if not np.any(positive_pixels):
+        return _interpolate_with_weights(x_f, y_f, x_new_f)
+    result = np.empty((x_new_f.size, flat.shape[1]), dtype=np.float64)
+    positive = flat[:, positive_pixels]
+    result[:, positive_pixels] = _interpolate_positive(x_f, positive, x_new_f)
+    negative = flat[:, ~positive_pixels]
+    result[:, ~positive_pixels] = _interpolate_with_weights(
+        x_f, negative, x_new_f
+    )
+    return result.reshape((x_new_f.size, *spatial_shape))

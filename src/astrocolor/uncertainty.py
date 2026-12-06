@@ -379,7 +379,26 @@ class Uncertainty:
         `principal_axes()`, because a full eigendecomposition would be too
         expensive for every covariance construction.
         """
-        covariance = np.array(covariance_matrix, dtype=np.float64)
+        return cls._from_covariance_owned(
+            np.array(covariance_matrix, dtype=np.float64), data_shape, name
+        )
+
+    @classmethod
+    def _from_covariance_owned(
+        cls,
+        covariance_matrix: npt.NDArray[np.floating],
+        data_shape: tuple[int, ...],
+        name: object = None
+    ) -> Self:
+        """
+        Validates a covariance and takes ownership of its array.
+
+        Internal counterpart of `from_covariance()` for freshly allocated
+        matrices: skipping the defensive copy avoids a second full-size
+        allocation during covariance extension and propagation.
+        """
+        # Perf: the caller owns the freshly allocated matrix, so no copy.
+        covariance = np.asarray(covariance_matrix, dtype=np.float64)
         diagonal = cls._validate_covariance(covariance, data_shape, name)
         _zero_tolerated_negative_variances(covariance, diagonal)
         return cls.from_covariance_unchecked(covariance, data_shape)
@@ -869,11 +888,60 @@ class Uncertainty:
             )
             result._raise_if_non_finite('Pairwise interpolation')
             return result
-        covariance = self.covariance_matrix
+        # Perf: a shared (n, n) covariance is indexed directly instead of being
+        # broadcast to (n, n, *spatial) first. When both weight arrays are
+        # spatially constant, the pairwise mapping is one (m, n) operator and
+        # `propagate()` keeps the result shared instead of materializing four
+        # full (m, m, *spatial) terms. The fast path needs a non-empty spatial
+        # axis: in 1D it has no representation advantage, and the (m, n)
+        # operator is asymptotically worse than the block form.
+        covariance_storage = cast(npt.NDArray[np.floating], self._covariance_matrix)
+        if (
+            covariance_storage.ndim == 2
+            and self.spatial_shape
+            and 0 not in self.spatial_shape
+        ):
+            def constant_spectral_weight(
+                weight: npt.NDArray[np.floating],
+            ) -> npt.NDArray[np.floating] | None:
+                spectral = weight[(slice(None),) + (0,) * len(self.spatial_shape)]
+                broadcast_shape = (output_size, *((1,) * len(self.spatial_shape)))
+                if np.array_equal(
+                    weight,
+                    np.broadcast_to(spectral.reshape(broadcast_shape), weight.shape),
+                ):
+                    return spectral
+                return None
+
+            left_spectral = constant_spectral_weight(left_weights)
+            right_spectral = constant_spectral_weight(right_weights)
+            if left_spectral is not None and right_spectral is not None:
+                rows = np.arange(output_size)
+                operator = np.zeros(
+                    (output_size, self.spectral_size), dtype=np.float64
+                )
+                operator[rows, left_indices] = left_spectral
+                operator[rows, right_indices] = right_spectral
+                result = self.propagate(operator)
+                result._raise_if_non_finite('Pairwise interpolation')
+                return result
+        covariance = covariance_storage
         left_left = covariance[np.ix_(left_indices, left_indices)]
         left_right = covariance[np.ix_(left_indices, right_indices)]
         right_left = covariance[np.ix_(right_indices, left_indices)]
         right_right = covariance[np.ix_(right_indices, right_indices)]
+        if covariance.ndim == 2:
+            # A shared matrix has no spatial axes yet; add singleton axes so
+            # the four blocks broadcast against per-pixel weights below.
+            block_shape = (
+                output_size,
+                output_size,
+                *((1,) * len(self.spatial_shape)),
+            )
+            left_left = left_left.reshape(block_shape)
+            left_right = left_right.reshape(block_shape)
+            right_left = right_left.reshape(block_shape)
+            right_right = right_right.reshape(block_shape)
         left_a = left_weights[:, np.newaxis]
         left_b = left_weights[np.newaxis, :]
         right_a = right_weights[:, np.newaxis]
@@ -1058,17 +1126,72 @@ class Uncertainty:
         Computes `matrix @ diag(variance) @ matrix.T` for a sparse operator
         without densifying it.
         """
+        # Perf: a single pass over the nonzero pattern avoids rebuilding a
+        # sparse matrix for every spatial pixel. Every contribution
+        # `A[a, k] * A[b, k] * V[k, p]` is added to the output block, and CSC
+        # arrays provide the matching rows. Measured on a 41 x 200 operator
+        # with 400 pixels: ~120 ms -> ~4 ms.
         variance = cast(npt.NDArray[np.floating], self._variance)
         n = self.spectral_size
-        flattened = np.sqrt(variance.reshape(n, -1))
+        flattened = variance.reshape(n, -1)
         output_size = matrix.shape[0]
-        pixel_count = cast(int, flattened.shape[1])
-        covariance = np.empty(
+        pixel_count = flattened.shape[1]
+        operator = matrix.tocsr()
+        if not operator.has_canonical_format:
+            operator = operator.copy()
+            operator.sum_duplicates()
+        transposed = operator.tocsc()
+        transposed.sum_duplicates()
+        nnz = operator.nnz
+        # Perf: the per-nonzero pass amortizes its Python loop only when there
+        # are enough pixels. For a few pixels the per-pixel sparse product is
+        # faster, especially when the operator has many nonzeros (a dense
+        # input grid binned to a coarse output grid). The cutoffs follow the
+        # measured crossovers for small, medium and large operators.
+        if nnz <= 1024:
+            vectorized = pixel_count >= 8
+        elif nnz <= 4096:
+            vectorized = pixel_count >= 128
+        else:
+            vectorized = pixel_count >= 512
+        if not vectorized:
+            covariance = np.empty(
+                (output_size, output_size, pixel_count), dtype=np.float64
+            )
+            standard_deviation = np.sqrt(flattened)
+            for index in range(pixel_count):
+                weighted = operator.multiply(
+                    standard_deviation[:, index][np.newaxis, :]
+                ).tocsr()
+                covariance[:, :, index] = (weighted @ weighted.T).toarray()
+            return cast(
+                npt.NDArray[np.floating],
+                covariance.reshape(
+                    (output_size, output_size, *self.spatial_shape)
+                ),
+            )
+        covariance = np.zeros(
             (output_size, output_size, pixel_count), dtype=np.float64
         )
-        for index in range(pixel_count):
-            weighted = matrix.multiply(flattened[:, index][np.newaxis, :]).tocsr()
-            covariance[:, :, index] = (weighted @ weighted.T).toarray()
+        indptr = cast(npt.NDArray[np.integer], operator.indptr)
+        indices = cast(npt.NDArray[np.integer], operator.indices)
+        data = cast(npt.NDArray[np.floating], operator.data)
+        column_indptr = cast(npt.NDArray[np.integer], transposed.indptr)
+        column_indices = cast(npt.NDArray[np.integer], transposed.indices)
+        column_data = cast(npt.NDArray[np.floating], transposed.data)
+        for row in range(output_size):
+            for position in range(indptr[row], indptr[row + 1]):  # pyright: ignore[reportAny]
+                column = indices[position]  # pyright: ignore[reportAny]
+                row_weight = data[position]  # pyright: ignore[reportAny]
+                if row_weight == 0.:
+                    continue
+                start = column_indptr[column]
+                stop = column_indptr[column + 1]
+                covariance[row, column_indices[start:stop], :] += (
+                    row_weight
+                    * column_data[start:stop, np.newaxis]
+                    * flattened[column, :][np.newaxis, :]
+                )
         return cast(
             npt.NDArray[np.floating],
             covariance.reshape((output_size, output_size, *self.spatial_shape)),

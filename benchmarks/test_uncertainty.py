@@ -2,6 +2,8 @@
 Benchmarks for uncertainty propagation: compact std versus full covariance.
 """
 
+from typing import cast
+
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -64,6 +66,54 @@ def full_uncertainty(spectra: dict[str, ac.Spectrum]) -> ac.Uncertainty:
     uncertainty = spectra['full'].uncertainty
     assert uncertainty is not None
     return uncertainty
+
+
+@pytest.fixture(scope='session')
+def covariance_extension_spectrum() -> ac.Spectrum:
+    """ A large full covariance that has to be placed into a wider grid. """
+    size = 1000
+    nm = np.arange(400., 400. + 5. * size, 5.)
+    return ac.Spectrum(nm, (nm / 500.) ** -2, np.eye(size))
+
+
+@pytest.fixture(scope='session')
+def covariance_extension_request() -> npt.NDArray[np.floating]:
+    size = 1000
+    return np.arange(400., 400. + 5. * (size + 200), 5.)
+
+
+@pytest.fixture(scope='session')
+def shared_pairwise_inputs() -> tuple[
+    ac.Uncertainty,
+    npt.NDArray[np.integer],
+    npt.NDArray[np.integer],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+]:
+    """ A shared covariance with constant per-pixel interpolation weights. """
+    size, output_size, pixels = 20, 18, 1000
+    shared = np.eye(size) * 0.01
+    uncertainty = ac.Uncertainty.from_covariance(shared, (size, pixels))
+    left: npt.NDArray[np.integer] = np.arange(output_size)
+    right: npt.NDArray[np.integer] = np.minimum(left + 1, size - 1)
+    same = cast(npt.NDArray[np.bool_], left == right)
+    left = np.asarray(np.where(same, right - 1, left), dtype=np.intp)
+    weight_left = np.full((output_size, pixels), 0.5)
+    return uncertainty, left, right, weight_left, 1. - weight_left
+
+
+@pytest.fixture(scope='session')
+def sparse_diagonal_inputs() -> tuple[
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+]:
+    """ A dense input grid whose binning operator exceeds the dense-operator limit. """
+    wavelengths = np.arange(400., 601., 1.)
+    profile = (wavelengths / 500.) ** -2
+    values: npt.NDArray[np.floating] = np.repeat(profile[:, np.newaxis], 400, axis=1)
+    standard_deviation: npt.NDArray[np.floating] = np.full(values.shape, 0.01)
+    return wavelengths, values, standard_deviation
 
 
 @REPRESENTATIONS
@@ -153,6 +203,43 @@ def test_covariance_validation_with_roundoff(
         covariance_121_roundoff,
         (nm.size,),
     )
+
+
+def test_covariance_extension(
+    benchmark: BenchmarkFixture,
+    covariance_extension_spectrum: ac.Spectrum,
+    covariance_extension_request: npt.NDArray[np.floating],
+) -> None:
+    benchmark(
+        covariance_extension_spectrum.determine_at_trusted_wavelengths,
+        covariance_extension_request,
+    )
+
+
+def test_shared_covariance_pairwise_propagation(
+    benchmark: BenchmarkFixture,
+    shared_pairwise_inputs: tuple[
+        ac.Uncertainty,
+        npt.NDArray[np.integer],
+        npt.NDArray[np.integer],
+        npt.NDArray[np.floating],
+        npt.NDArray[np.floating],
+    ],
+) -> None:
+    uncertainty, left, right, weight_left, weight_right = shared_pairwise_inputs
+    benchmark(uncertainty.propagate_pairwise, left, right, weight_left, weight_right)
+
+
+def test_sparse_diagonal_binning_with_uncertainty(
+    benchmark: BenchmarkFixture,
+    sparse_diagonal_inputs: tuple[
+        npt.NDArray[np.floating],
+        npt.NDArray[np.floating],
+        npt.NDArray[np.floating],
+    ],
+) -> None:
+    wavelengths, values, standard_deviation = sparse_diagonal_inputs
+    benchmark(ac.SpectralSet, wavelengths, values, standard_deviation)
 
 
 def test_full_covariance_variance_access(

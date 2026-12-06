@@ -177,6 +177,19 @@ def test_spectrometry_cube_extrapolation(
     )
 
 
+def test_spectrometry_cube_clip_inside(
+    benchmark: BenchmarkFixture,
+    spectral_cube: ac.SpectralCube,
+) -> None:
+    """ Clipping to a range already inside the source must not copy the cube. """
+    benchmark(
+        ac.get_spectrometry,
+        spectral_cube,
+        np.arange(450., 651., 5.),
+        clip=True,
+    )
+
+
 def test_color_line_from_spectral_set(
     benchmark: BenchmarkFixture,
     spectral_set: ac.SpectralSet,

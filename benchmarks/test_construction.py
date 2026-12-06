@@ -40,6 +40,15 @@ def sparse_cube(sparse_values: npt.NDArray[np.floating]) -> npt.NDArray[np.float
 
 
 @pytest.fixture(scope='session')
+def sparse_cube_with_zero(
+    sparse_cube: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    cube = sparse_cube.copy()
+    cube[3, 0, 0] = 0.
+    return cube
+
+
+@pytest.fixture(scope='session')
 def nm_clustered() -> npt.NDArray[np.floating]:
     return np.array([400., 420., 450., 490., 499.9, 500., 500.1, 530., 580., 640., 700.])
 
@@ -79,6 +88,37 @@ def gapped_values(nm_gapped: npt.NDArray[np.floating]) -> npt.NDArray[np.floatin
 @pytest.fixture(scope='session')
 def gapped_std(nm_gapped: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
     return np.full(nm_gapped.size, 0.01)
+
+
+@pytest.fixture(scope='session')
+def nm_loose_large() -> npt.NDArray[np.floating]:
+    """ A jittered dense grid that takes the agglomeration branch. """
+    rng = np.random.default_rng(3)
+    grid = 400. + 5. * np.arange(1000)
+    return np.sort(grid + rng.uniform(-2., 2., grid.size))
+
+
+@pytest.fixture(scope='session')
+def emission_lines() -> npt.NDArray[np.floating]:
+    return np.linspace(400., 700., 200)
+
+
+@pytest.fixture(scope='session')
+def emission_cube(
+    emission_lines: npt.NDArray[np.floating],
+) -> npt.NDArray[np.floating]:
+    rng = np.random.default_rng(4)
+    return rng.random((emission_lines.size, 10, 10)) + 0.1
+
+
+@pytest.fixture(scope='session')
+def loose_large_values(nm_loose_large: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return (nm_loose_large / 500.) ** -2
+
+
+@pytest.fixture(scope='session')
+def loose_large_std(nm_loose_large: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    return np.full(nm_loose_large.size, 0.01)
 
 
 @pytest.fixture(scope='session')
@@ -173,6 +213,14 @@ def test_spectral_cube_construction_from_sparse_grid(
     benchmark(ac.SpectralCube, nm_sparse, sparse_cube)
 
 
+def test_spectral_cube_construction_from_sparse_grid_with_zero_pixel(
+    benchmark: BenchmarkFixture,
+    nm_sparse: npt.NDArray[np.floating],
+    sparse_cube_with_zero: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.SpectralCube, nm_sparse, sparse_cube_with_zero)
+
+
 def test_spectrum_construction_from_clustered_grid(
     benchmark: BenchmarkFixture,
     nm_clustered: npt.NDArray[np.floating],
@@ -204,6 +252,28 @@ def test_spectrum_construction_from_gapped_grid_with_uncertainty(
     gapped_std: npt.NDArray[np.floating],
 ) -> None:
     benchmark(ac.Spectrum, nm_gapped, gapped_values, gapped_std)
+
+
+def test_spectrum_construction_from_large_loose_grid_with_uncertainty(
+    benchmark: BenchmarkFixture,
+    nm_loose_large: npt.NDArray[np.floating],
+    loose_large_values: npt.NDArray[np.floating],
+    loose_large_std: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.Spectrum, nm_loose_large, loose_large_values, loose_large_std)
+
+
+def test_emission_cube_construction(
+    benchmark: BenchmarkFixture,
+    emission_lines: npt.NDArray[np.floating],
+    emission_cube: npt.NDArray[np.floating],
+) -> None:
+    benchmark(
+        ac.SpectralCube,
+        emission_lines,
+        emission_cube,
+        is_emission_spectrum=True,
+    )
 
 
 def test_spectral_cube_construction(

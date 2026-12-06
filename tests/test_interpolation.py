@@ -164,6 +164,21 @@ class TestInterpolateLinear:
         with pytest.raises(DuplicateWavelengthsError, match='interpolation'):
             _ = interpolate(x, y, np.array([390., 400., 450., 500.]))
 
+    def test_mixed_positive_and_zero_pixels(self):
+        """ A zero pixel must not force positive pixels through the weight path. """
+        x = np.array([400., 500., 600.])
+        y = np.column_stack((
+            np.array([1., 2., 4.]),
+            np.array([1., 0., 4.]),
+        ))
+        x_new = np.array([450., 550.])
+
+        result = interpolate(x, y, x_new)
+        expected_positive = interpolate(x, y[:, 0], x_new)
+        expected = np.column_stack((expected_positive, np.array([0.5, 2.])))
+
+        np.testing.assert_allclose(result, expected)
+
     # Existing test: full-range interpolation with both modes
     def test_full_range_interpolation(self):
         x = np.array([3, 5, 8, 9, 11])

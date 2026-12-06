@@ -279,22 +279,30 @@ def agglomerate(
     `merged_y = merge_matrix @ y`. Each row contains the original quadrature
     weights normalized by the final group weight. The matrix has exactly one
     non-zero per original point.
+
+    When no merge occurs, `spectral_dist` may be a view of `y`; callers must
+    not mutate it through the returned object.
     """
     if threshold <= 0:
         raise ValueError('Agglomeration threshold must be positive')
 
-    # Work on private copies: x_f is also used as mutable linked-list storage.
+    # Perf: the wavelength copy is small and x_f is also used as mutable
+    # linked-list storage. The brightness copy is deferred until a merge is
+    # actually needed, so the common already-clean path does not duplicate a
+    # whole cube.
     x_f = np.array(x, dtype=np.float64, copy=True)
-    y_f = np.array(y, dtype=np.float64, copy=True)
+    y_f = np.asarray(y, dtype=np.float64)
     n = x_f.size
     if n < 2:
-        return AgglomeratedGrid(x_f, y_f, np.ones(n), None)
+        return AgglomeratedGrid(x_f, np.array(y_f, copy=True), np.ones(n), None)
 
-    # Perf: grids without short segments return before the heap and linked-list
-    # structures are built; this is the common path for clean loose grids.
+    # Perf: grids without short segments return before the heap, linked-list
+    # structures and the brightness copy; this is the common path for clean
+    # loose grids. `spectral_dist` may be a view of the input in this case.
     weights = trapezoid_weights(x_f)
     if np.all(np.diff(x_f) >= threshold):
         return AgglomeratedGrid(x_f, y_f, weights, None)
+    y_f = np.array(y_f, copy=True)
 
     # Perf: active groups are contiguous intervals of the original samples.
     # Storing their bounds is enough for the merge matrix: the final matrix

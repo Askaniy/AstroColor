@@ -139,6 +139,27 @@ def test_negative_edge_keeps_its_uncertainty() -> None:
     np.testing.assert_allclose(result.standard_deviation, np.full(requested.size, 0.1))
 
 
+def test_non_positive_tail_skips_the_slope_estimator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ A zero-edged filter tail has no positive anchor and needs no slope. """
+    from astrocolor import extrapolation
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError('The slope estimator must not run for a non-positive edge')
+
+    monkeypatch.setattr(extrapolation, '_robust_log_slope', fail)
+    spectrum = Spectrum([500., 505., 510.], [0., 1., 0.])
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+
+    np.testing.assert_array_equal(
+        result.spectral_dist,
+        np.array([0., 0., 0., 1., 0., 0., 0.]),
+    )
+
+
 def test_mixed_positive_and_negative_edges_keep_uncertainty() -> None:
     """ Positive and negative pixels in one set must not share the scaling bug. """
     nm = np.array([500., 505., 510.])

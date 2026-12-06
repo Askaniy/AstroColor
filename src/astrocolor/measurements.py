@@ -9,7 +9,7 @@ wavelength.
 """
 
 from collections.abc import Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Literal, cast, overload
 
 import numpy as np
@@ -228,6 +228,28 @@ def _check_photometry_overlap(
     _report_overlap(worst_coverage, subject, target, overlap, also, source=source)
 
 
+def _clip_spectral_object(
+    target: SpectralObject,
+    start: float,
+    end: float,
+    requested_wavelengths: npt.NDArray[np.integer],
+) -> SpectralObject:
+    """
+    Clips an already-covering object to the requested grid.
+
+    Used when the requested range lies inside the source grid: a shallow copy
+    plus a slice avoids the full `spectral_dist.copy()` that
+    `determine_at_trusted_wavelengths()` performs before clipping. The caller
+    limits this helper to exact `Spectrum`, `SpectralSet` and `SpectralCube`;
+    subclasses keep their own `determine_at_trusted_wavelengths()`.
+    """
+    output = copy(target)
+    output.spectral_dist = target.get_spectral_dist_at_wavelengths(start, end)
+    output.uncertainty = target.get_uncertainty_at_wavelengths(start, end)
+    output.wavelength_nm = requested_wavelengths
+    return output
+
+
 @overload
 def get_spectrometry(
     target: Filter,
@@ -371,12 +393,26 @@ def get_spectrometry(
         float(cast(int, requested_wavelengths[-1])),
         overlap,
     )
-    spectral_obj = target.determine_at_trusted_wavelengths(requested_wavelengths)
-    # Spectral range clipping
-    if clip and not np.array_equal(spectral_obj.wavelength_nm, requested_wavelengths):
-        spectral_obj.spectral_dist = spectral_obj.get_spectral_dist_at_wavelengths(nm_min, nm_max)
-        spectral_obj.uncertainty = spectral_obj.get_uncertainty_at_wavelengths(nm_min, nm_max)
-        spectral_obj.wavelength_nm = requested_wavelengths
+    # Perf: when the request is already inside the source, slicing is enough;
+    # determine_at_trusted_wavelengths() would copy the whole array first.
+    if (
+        clip
+        and isinstance(target, SpectralObject)
+        and type(target) in (Spectrum, SpectralSet, SpectralCube)
+        and requested_wavelengths[0] >= target.wavelength_nm[0]
+        and requested_wavelengths[-1] <= target.wavelength_nm[-1]
+        and not np.array_equal(target.wavelength_nm, requested_wavelengths)
+    ):
+        spectral_obj = _clip_spectral_object(
+            target, nm_min, nm_max, requested_wavelengths
+        )
+    else:
+        spectral_obj = target.determine_at_trusted_wavelengths(requested_wavelengths)
+        # Spectral range clipping
+        if clip and not np.array_equal(spectral_obj.wavelength_nm, requested_wavelengths):
+            spectral_obj.spectral_dist = spectral_obj.get_spectral_dist_at_wavelengths(nm_min, nm_max)
+            spectral_obj.uncertainty = spectral_obj.get_uncertainty_at_wavelengths(nm_min, nm_max)
+            spectral_obj.wavelength_nm = requested_wavelengths
     # Sanity checks
     if (len_nm := spectral_obj.wavelength_nm.size) != (len_values := len(spectral_obj.spectral_dist)):
         raise InconsistentAxesError(len_nm, len_values, spectral_obj.name)

@@ -137,6 +137,34 @@ class TestMonochromaticSpectrum:
         assert cube.wavelength_nm[-1] == 610
         np.testing.assert_allclose(cube.integrate(), np.ones((1, 1)), rtol=1e-10)
 
+    def test_emission_does_not_resample_each_line(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def fail(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError('Emission kernels must be built directly')
+
+        monkeypatch.setattr(ac.Spectrum, 'determine_at_trusted_wavelengths', fail)
+        spectrum = ac.Spectrum([501., 602.], [2., 3.], is_emission_spectrum=True)
+
+        np.testing.assert_allclose(spectrum.integrate(), 5., rtol=1e-10)
+
+    def test_emission_matches_sum_of_monochromatic_kernels(self) -> None:
+        wavelengths = [501.3, 602.7]
+        intensities = [2., 3.]
+        spectrum = ac.Spectrum(
+            wavelengths, intensities, is_emission_spectrum=True
+        )
+
+        combined = np.zeros_like(spectrum.spectral_dist)
+        for wavelength, intensity in zip(wavelengths, intensities):
+            line = ac.Spectrum.monochromatic(wavelength, intensity)
+            combined += line.determine_at_trusted_wavelengths(
+                spectrum.wavelength_nm
+            ).spectral_dist
+
+        np.testing.assert_allclose(spectrum.spectral_dist, combined, rtol=1e-12)
+
 
 class TestNarrowSpectrum:
 
@@ -597,6 +625,13 @@ class TestAgglomeration:
         np.testing.assert_array_equal(result.wavelength_nm, nm)
         np.testing.assert_array_equal(result.spectral_dist, values)
 
+    def test_clean_grid_aliases_input_brightness(self):
+        """ The no-merge fast path intentionally returns a view of y. """
+        nm = np.array([400., 450., 500., 550.])
+        values = np.array([1., 2., 3., 4.])
+        result = agglomerate(nm, values, 2.5)
+        assert np.shares_memory(result.spectral_dist, values)
+
     def test_interior_short_pair_does_not_amplify(self):
         nm = np.array([
             400., 410., 420., 430., 440., 450.,
@@ -913,6 +948,46 @@ class TestDenseNonUniformBinning:
         assert spectrum.covariance_matrix.shape == (541, 541)
         assert np.all(np.isfinite(spectrum.covariance_matrix))
 
+    def test_dense_values_do_not_depend_on_uncertainty(self):
+        nm = np.concatenate((np.arange(400., 450., 1.), np.arange(500., 550., 1.)))
+        values = (nm / 500.) ** -4
+        without_uncertainty = ac.Spectrum(nm, values)
+        with_uncertainty = ac.Spectrum(nm, values, np.full(nm.size, 0.1))
+
+        np.testing.assert_array_equal(
+            with_uncertainty.wavelength_nm,
+            without_uncertainty.wavelength_nm,
+        )
+        np.testing.assert_allclose(
+            with_uncertainty.spectral_dist,
+            without_uncertainty.spectral_dist,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert with_uncertainty.standard_deviation is not None
+        assert np.all(with_uncertainty.standard_deviation >= 0.)
+
+    def test_dense_values_match_on_random_gapped_grids(self):
+        rng = np.random.default_rng(12)
+        for _ in range(3):
+            nm = np.concatenate((
+                np.sort(rng.uniform(400., 500., 150)),
+                np.sort(rng.uniform(560., 700., 150)),
+            ))
+            values = rng.uniform(0.1, 2., nm.size)
+
+            without_uncertainty = ac.Spectrum(nm, values)
+            with_uncertainty = ac.Spectrum(
+                nm, values, np.full(nm.size, 0.05)
+            )
+
+            np.testing.assert_allclose(
+                with_uncertainty.spectral_dist,
+                without_uncertainty.spectral_dist,
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
     def test_dense_grid_with_gaps_is_binned_exactly(self):
         nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
         spectrum = ac.Spectrum(nm, nm / 100.)
@@ -943,6 +1018,25 @@ class TestDenseNonUniformBinning:
                 (spectrum.spectral_size, 2, 2),
             ),
         )
+
+
+def test_loose_set_and_cube_with_empty_spatial_axis_and_shared_covariance():
+    """ Empty spatial axes survive loose resampling with shared covariance. """
+    nm = np.array([400., 420., 499.9, 500., 500.1, 530., 580., 640., 700.])
+    covariance = np.eye(nm.size)
+
+    spectral_set = ac.SpectralSet(nm, np.empty((nm.size, 0)), covariance)
+    assert spectral_set.spectral_dist.shape[1:] == (0,)
+    assert spectral_set.wavelength_nm.size > 0
+    assert spectral_set.uncertainty is not None
+    assert spectral_set.uncertainty.covariance_input().shape[2:] == (0,)
+
+    with ac.Config.override(ignore_uncertainty_for_cubes=False):
+        cube = ac.SpectralCube(nm, np.empty((nm.size, 0, 0)), covariance)
+    assert cube.spectral_dist.shape[1:] == (0, 0)
+    assert cube.wavelength_nm.size > 0
+    assert cube.uncertainty is not None
+    assert cube.uncertainty.covariance_input().shape[2:] == (0, 0)
 
 
 def test_photon_conversion_keeps_square_spectral_set_per_spectrum():

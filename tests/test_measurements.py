@@ -515,6 +515,62 @@ class TestSpectrometryOverlap:
         np.testing.assert_equal(result.wavelength_nm, np.arange(500, 601, 5))
         np.testing.assert_allclose(result.spectral_dist, 1.)
 
+    def test_clip_filter_keeps_filter_family(self) -> None:
+        band = _box(450, 550, 'band')
+        result = ac.get_spectrometry(band, [480, 520], clip=True)
+
+        assert isinstance(result, ac.Filter)
+        np.testing.assert_equal(result.wavelength_nm, np.arange(480, 521, 5))
+        np.testing.assert_allclose(
+            result.spectral_dist,
+            band.get_spectral_dist_at_wavelengths(480, 520),
+        )
+
+    def test_clip_filter_set_keeps_filter_family(self) -> None:
+        filters = ac.FilterSet.from_filters([
+            _box(450, 500, 'a'), _box(550, 600, 'b'),
+        ])
+        result = ac.get_spectrometry(filters, [480, 580], clip=True)
+
+        assert isinstance(result, ac.FilterSet)
+        np.testing.assert_equal(result.wavelength_nm, np.arange(480, 581, 5))
+        np.testing.assert_allclose(
+            result.spectral_dist,
+            filters.get_spectral_dist_at_wavelengths(480, 580),
+        )
+
+    def test_clip_preserves_covariance(self) -> None:
+        nm = np.arange(400., 701., 5.)
+        covariance = np.eye(nm.size) * 0.01
+        covariance[0, 1] = covariance[1, 0] = 0.002
+        spectrum = ac.Spectrum(nm, np.ones(nm.size), covariance)
+
+        result = ac.get_spectrometry(spectrum, [500, 550], clip=True)
+
+        assert result.uncertainty is not None
+        assert result.uncertainty.is_covariance
+        result_covariance = result.covariance_matrix
+        assert result_covariance is not None
+        np.testing.assert_allclose(
+            result_covariance,
+            covariance[20:31, 20:31],
+        )
+
+    def test_clip_inside_source_skips_full_determination(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        spectrum = _spectrum(400, 700)
+
+        def fail(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError('A request inside the source must not be resampled')
+
+        monkeypatch.setattr(ac.Spectrum, 'determine_at_trusted_wavelengths', fail)
+        result = ac.get_spectrometry(spectrum, [552, 598], clip=True)
+
+        np.testing.assert_equal(result.wavelength_nm, np.arange(550, 601, 5))
+        np.testing.assert_allclose(result.spectral_dist, 1.)
+
     def test_request_inside_the_source_is_silent(self) -> None:
         spectrum = _spectrum(400, 700)
         with warnings.catch_warnings(record=True) as caught:

@@ -106,7 +106,7 @@ def _robust_log_slope(
     ):
         count = pair_count
         for index in range(pair_count):
-            denominator = cast(float, d_ln_x[index]) if d_ln_x[index] != 0. else 1.
+            denominator = cast(float, d_ln_x[index])
             slopes[index] = (ln_y[second[index]] - ln_y[first[index]]) / denominator
         median = _median_all_valid(slopes)
         if not with_error:
@@ -173,10 +173,15 @@ def _power_law_tail(
     edge_x = float(np.asarray(x, dtype=np.float64)[edge_index])  # pyright: ignore[reportAny]
     edge_y = cast(npt.NDArray[np.floating], y_f[edge_index])
 
-    # A robust slope is estimated from the edge window. Without a positive
-    # anchor or a usable slope, keep the local fallback for the whole tail.
+    # Perf: a non-positive anchor or a tail without any positive edge pixel
+    # cannot use the power law, so skip the robust slope estimate entirely.
+    # This is a common case for filter profiles.
+    if edge_x <= 0 or not np.any(edge_y > 0):
+        return interpolate(x, y_f, x_new_f), None
+    # A robust slope is estimated from the edge window. Without a usable slope,
+    # keep the local fallback for the whole tail.
     statistics = _robust_log_slope(x, y_f, side, with_error=with_error)
-    if statistics is None or edge_x <= 0:
+    if statistics is None:
         return interpolate(x, y_f, x_new_f), None
     slope, slope_std = statistics
 
@@ -215,11 +220,21 @@ def _power_law_tail(
     valid = usable[np.newaxis, ...] & positive_target.reshape((-1, *extra))
     valid &= np.isfinite(values)
 
-    # The all-valid case returned through the fast path above, so only invalid
-    # pixels need the local interpolation. Computing it on demand avoids a full
-    # log-log pass over every tail point (about 13 ms on a 61 x 100 x 100 cube).
-    fallback = interpolate(x, y_f, x_new_f)
-    values = cast(npt.NDArray[np.floating], np.where(valid, values, fallback))
+    # Perf: the all-valid case returned through the fast path above, so only
+    # rows with at least one invalid pixel need the local interpolation.
+    # Computing it on demand avoids a full log-log pass over every tail point
+    # (about 13 ms on a 61 x 100 x 100 cube).
+    invalid = ~valid
+    spatial_axes = tuple(range(1, invalid.ndim))
+    if spatial_axes:
+        invalid_rows = np.flatnonzero(np.any(invalid, axis=spatial_axes))
+    else:
+        invalid_rows = np.flatnonzero(invalid)
+    if invalid_rows.size:
+        fallback = interpolate(x, y_f, x_new_f[invalid_rows])
+        values[invalid_rows] = np.where(
+            invalid[invalid_rows], fallback, values[invalid_rows]
+        )
     if slope_std is None:
         return values, None
 
@@ -300,8 +315,10 @@ def extrapolate(
     step: int
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     """
-    Extends a curve to `x_new` with a log-log power law on each positive
-    edge. Only the parts outside the existing grid are added.
+    Extends a curve to cover `x_new` with a log-log power law on each positive
+    edge. The result is the union of the original grid and the requested range;
+    only the parts outside the existing grid are synthesized. A single input
+    point is continued as a constant.
 
     A zero edge pixel stays zero with zero uncertainty (most likely it is a
     filter profile). A non-positive edge is continued as a constant. For a

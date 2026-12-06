@@ -1,8 +1,10 @@
 import warnings
 from math import sqrt
 from sys import float_info
+from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
@@ -138,6 +140,93 @@ def test_propagate_pairwise_two_sources_promotes_to_covariance() -> None:
     assert result.covariance_input().shape == (4, 4, 2)
     assert result.standard_deviation is not None
     np.testing.assert_allclose(result.standard_deviation, sqrt(0.005))
+
+
+def test_propagate_pairwise_keeps_shared_covariance_for_constant_weights() -> None:
+    size = 6
+    shared = np.eye(size) * 0.01 + 0.001
+    uncertainty = Uncertainty.from_covariance(shared, (size, 2))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.full((4, 2), 0.5)
+    weight_right = np.full((4, 2), 0.5)
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert result.covariance_input().shape == (4, 4)
+    operator = np.zeros((4, size))
+    rows = np.arange(4)
+    operator[rows, left] = 0.5
+    operator[rows, right] = 0.5
+    expected = operator @ shared @ operator.T
+    np.testing.assert_allclose(result.covariance_input(), expected)
+
+
+def test_propagate_pairwise_shared_covariance_with_per_pixel_weights() -> None:
+    size = 6
+    shared = np.eye(size) * 0.01 + 0.001
+    uncertainty = Uncertainty.from_covariance(shared, (size, 2))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.array([
+        [0.2, 0.4],
+        [0.3, 0.5],
+        [0.4, 0.6],
+        [0.5, 0.7],
+    ])
+    weight_right = 1. - weight_left
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert result.covariance_input().shape == (4, 4, 2)
+    operator = np.zeros((4, size, 2))
+    rows = np.arange(4)
+    operator[rows, left] = weight_left
+    operator[rows, right] = weight_right
+    expected = cast(
+        npt.NDArray[np.floating],
+        np.einsum('aip,ij,bjp->abp', operator, shared, operator),
+    )
+    np.testing.assert_allclose(result.covariance_matrix, expected)
+
+
+def test_propagate_pairwise_1d_shared_covariance_uses_block_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    size = 6
+    shared = np.eye(size) * 0.01 + 0.001
+    uncertainty = Uncertainty.from_covariance(shared, (size,))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.full(4, 0.5)
+    weight_right = np.full(4, 0.5)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError('1D shared covariance must stay on the block path')
+
+    monkeypatch.setattr(Uncertainty, 'propagate', fail)
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert result.covariance_input().shape == (4, 4)
+    operator = np.zeros((4, size))
+    rows = np.arange(4)
+    operator[rows, left] = 0.5
+    operator[rows, right] = 0.5
+    np.testing.assert_allclose(result.covariance_input(), operator @ shared @ operator.T)
+
+
+def test_propagate_pairwise_handles_empty_spatial_axis() -> None:
+    size = 6
+    shared = np.eye(size) * 0.01
+    uncertainty = Uncertainty.from_covariance(shared, (size, 0))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.empty((4, 0))
+    weight_right = np.empty((4, 0))
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert result.covariance_input().shape == (4, 4, 0)
 
 
 def test_full_covariance_input_roundtrip():
