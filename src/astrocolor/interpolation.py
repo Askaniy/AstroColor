@@ -7,22 +7,36 @@ from typing import Literal, cast
 import numpy as np
 import numpy.typing as npt
 
+from .errors import DuplicateWavelengthsError
+
+
+def _reject_duplicate_x(x: npt.NDArray[np.integer | np.floating]) -> None:
+    """ Rejects duplicate wavelengths before interpolation. """
+    duplicates = cast(npt.NDArray[np.bool_], x[1:] == x[:-1])
+    if np.any(duplicates):
+        raise DuplicateWavelengthsError('interpolation')
+
 
 def interpolate_linear(
     x: npt.NDArray[np.integer | np.floating],
     y: npt.NDArray[np.floating],
-    x_new: npt.NDArray[np.integer | np.floating],
+    x_new: npt.ArrayLike,
     extrap_mode: Literal['linear', 'nearest'] = 'linear'
 ) -> npt.NDArray[np.floating]:
     """
     Multivariate linear interpolation with optional extrapolation.
     Equivalent to the `np.interp(x_new, x, y)`, but also works for sets and cubes.
     Allows two extrapolation modes: `linear` and `nearest` (with constant).
-    `x` must be sorted!
+    `x` must be sorted and strictly increasing; duplicate wavelengths are
+    rejected because they make the interpolation segment ambiguous.
     """
-    len_x = len(x)
+    x = np.asarray(x)
+    y = np.asarray(y)
+    x_new = np.atleast_1d(np.asarray(x_new))
+    len_x = x.size
     if len_x < 2:
         raise ValueError('x must contain at least 2 elements for interpolation')
+    _reject_duplicate_x(x)
     idx_all = np.searchsorted(x, x_new, side='right')
     on_right = cast(bool, x_new == x[-1])
     if np.any(on_right):
@@ -83,6 +97,7 @@ def _interpolation_geometry(
     n = x_f.size
     if n < 2:
         raise ValueError('x must contain at least 2 elements for interpolation')
+    _reject_duplicate_x(x_f)
     segment = np.searchsorted(x_f, x_new_f, side='right')
     left = np.clip(segment - 1, 0, n - 2)
     right = left + 1
@@ -132,6 +147,8 @@ def interpolation_weights(
 
     A segment with non-positive `y` falls back to linear interpolation. An
     exterior point next to a zero or negative corner stays at that corner.
+    `x` must be sorted and strictly increasing; duplicate wavelengths are
+    rejected before any index or weight is computed.
     """
     y_f = np.asarray(y, dtype=np.float64)
     left, right, t_linear, t_log, positive_x = _interpolation_geometry(x, x_new)
@@ -198,8 +215,9 @@ def interpolate(
     is handled, and combine the two source values with the returned weights.
     Both paths share the same piecewise linearization.
 
-    `x` must be sorted and contain at least two points. Works for 1D, 2D and
-    3D brightness arrays; the spectral axis is the first one.
+    `x` must be sorted, strictly increasing and contain at least two points.
+    Duplicate wavelengths are rejected; merge them before interpolation. Works
+    for 1D, 2D and 3D brightness arrays; the spectral axis is the first one.
     """
     x_f = np.asarray(x, dtype=np.float64)
     y_f = np.asarray(y, dtype=np.float64)

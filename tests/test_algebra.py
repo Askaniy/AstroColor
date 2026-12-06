@@ -12,6 +12,7 @@ from astrocolor.errors import (
     ErasingCorrelationsWarning,
     GamutClippingWarning,
     InconsistentUncertaintyShapeError,
+    NonFiniteCovarianceError,
     NonFiniteValuesWarning,
     SpatialAxisWarning,
     SpectralAxisWarning,
@@ -958,6 +959,88 @@ class TestCovarianceHandling:
             covariance,
         )
 
+    def test_shared_covariance_stays_shared_when_new_std_is_constant(self):
+        nm = np.arange(500, 526, 5)
+        covariance = correlated_covariance(nm.size)
+        obj = ac.SpectralSet(nm, np.ones((nm.size, 2)), covariance)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ErasingCorrelationsWarning)
+            output = obj.determine_at_trusted_wavelengths(np.arange(490, 541, 5))
+
+        assert output.uncertainty is not None
+        extended = output.uncertainty.covariance_input()
+        assert extended.shape == (output.spectral_size, output.spectral_size)
+        old_indices = np.searchsorted(output.wavelength_nm, nm)
+        np.testing.assert_allclose(
+            extended[np.ix_(old_indices, old_indices)],
+            covariance,
+        )
+        assert output.standard_deviation is not None
+        standard_deviation = output.standard_deviation
+        first_std = cast(npt.NDArray[np.floating], standard_deviation[0])
+        first_diagonal = cast(float, extended[0, 0])
+        first_value = cast(float, first_std[0])
+        second_value = cast(float, first_std[1])
+        np.testing.assert_allclose(first_diagonal, first_value**2)
+        np.testing.assert_allclose(first_value, second_value)
+
+    def test_shared_covariance_expands_when_new_std_varies(self):
+        nm = np.arange(500, 526, 5)
+        covariance = correlated_covariance(nm.size)
+        values = np.column_stack((
+            np.ones(nm.size),
+            np.arange(1., nm.size + 1.),
+        ))
+        obj = ac.SpectralSet(nm, values, covariance)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ErasingCorrelationsWarning)
+            output = obj.determine_at_trusted_wavelengths(np.arange(490, 541, 5))
+
+        assert output.uncertainty is not None
+        extended = output.uncertainty.covariance_input()
+        assert extended.shape == (output.spectral_size, output.spectral_size, 2)
+        old_indices = np.searchsorted(output.wavelength_nm, nm)
+        np.testing.assert_allclose(
+            extended[np.ix_(old_indices, old_indices)],
+            np.broadcast_to(covariance[:, :, np.newaxis], (nm.size, nm.size, 2)),
+        )
+        assert output.standard_deviation is not None
+        standard_deviation = output.standard_deviation
+        new_std = cast(npt.NDArray[np.floating], standard_deviation[0])
+        new_diagonal = cast(npt.NDArray[np.floating], extended[0, 0])
+        np.testing.assert_allclose(new_diagonal, new_std**2)
+        assert new_std[0] != new_std[1]
+
+    @staticmethod
+    def _nan_extend(
+        _covariance: npt.NDArray[np.floating],
+        _old_wavelengths: npt.NDArray[np.integer | np.floating],
+        new_wavelengths: npt.NDArray[np.integer | np.floating],
+        new_standard_deviation: npt.NDArray[np.floating] | None,
+    ) -> npt.NDArray[np.floating]:
+        """Returns a covariance that must fail validation, not trigger fallback."""
+        assert new_standard_deviation is not None
+        spatial_shape = new_standard_deviation.shape[1:]
+        return np.full(
+            (new_wavelengths.size, new_wavelengths.size, *spatial_shape),
+            np.nan,
+        )
+
+    def test_covariance_validation_error_is_not_swallowed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        nm = np.arange(500, 526, 5)
+        covariance = correlated_covariance(nm.size)
+        obj = ac.SpectralSet(nm, np.ones((nm.size, 2)), covariance)
+
+        monkeypatch.setattr(
+            'astrocolor.spectral_objects._extend_covariance', self._nan_extend
+        )
+        with pytest.raises(NonFiniteCovarianceError):
+            _ = obj.determine_at_trusted_wavelengths(np.arange(490, 541, 5))
+
     @staticmethod
     def _broken_extend(
         _covariance: npt.NDArray[np.floating],
@@ -1038,7 +1121,7 @@ class TestCovarianceHandling:
             obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
 
         operator = spectral_binning_matrix(
-            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm)
         )
         expected = propagate_covariance(covariance, operator)
         covariance = obj.covariance_matrix
@@ -1053,7 +1136,7 @@ class TestCovarianceHandling:
             obj = ac.Spectrum(nm, np.ones(nm.size), covariance)
 
         operator = spectral_binning_matrix(
-            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm)
         )
         expected = propagate_covariance(covariance, operator)
         actual = obj.covariance_matrix
@@ -1070,7 +1153,7 @@ class TestCovarianceHandling:
             obj = ac.SpectralSet(nm, values, covariance)
 
         operator = spectral_binning_matrix(
-            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm)
         )
         expected = propagate_covariance(covariance, operator)
         actual = obj.covariance_matrix
@@ -1090,7 +1173,7 @@ class TestCovarianceHandling:
             obj = ac.SpectralCube(nm, values, covariance)
 
         operator = spectral_binning_matrix(
-            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm), nm.size
+            nm, obj.wavelength_nm, obj.nm_step, np.diff(nm)
         )
         expected = propagate_covariance(covariance, operator)
         actual = obj.covariance_matrix
@@ -1248,7 +1331,7 @@ class TestCovarianceHandling:
 
         _, y_std_new = spectral_binning(x, y, y_std, x_new, 5., x_diff)
 
-        operator = spectral_binning_matrix(x, x_new, 5., x_diff, x.size)
+        operator = spectral_binning_matrix(x, x_new, 5., x_diff)
         variance = cast(
             npt.NDArray[np.floating],
             np.einsum('ai,i...,ai->a...', operator, y_std**2, operator),

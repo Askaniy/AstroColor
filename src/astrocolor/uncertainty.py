@@ -789,8 +789,10 @@ class Uncertainty:
         It is used for log-log interpolation, where the Jacobian depends on the
         local brightness value.
 
-        A compact uncertainty stays compact; a full covariance produces a full
-        output covariance. The two source indices must differ.
+        If every output point has at most one non-zero weight, the compact
+        uncertainty stays compact. If any point combines two sources, the
+        result becomes a full covariance. A full input covariance produces a
+        full output covariance. The two source indices must differ.
         """
         left_indices: npt.NDArray[np.integer] = np.asarray(left, dtype=np.intp)
         right_indices: npt.NDArray[np.integer] = np.asarray(right, dtype=np.intp)
@@ -818,26 +820,20 @@ class Uncertainty:
                 (left_weights.shape, right_weights.shape), expected, name
             )
         new_shape = (output_size, *self.spatial_shape)
-        # Perf: a one-source output (one weight is zero) stays compact and never
-        # materializes the (m, m, *spatial) covariance. Two-source interpolation
-        # does create correlations, so the compact diagonal is promoted.
+        # Perf: a one-source output (at most one non-zero weight per pixel)
+        # stays compact and never materializes the (m, m, *spatial) covariance.
+        # Two-source interpolation does create correlations, so the compact
+        # diagonal is promoted.
         if self._variance is not None:
             variance = self._variance
             left_zero = left_weights == 0  # pyright: ignore[reportAny]
             right_zero = right_weights == 0  # pyright: ignore[reportAny]
             if np.all(left_zero | right_zero):  # pyright: ignore[reportAny]
-                use_left = ~left_zero  # pyright: ignore[reportAny]
-                indices = cast(
-                    npt.NDArray[np.integer],
-                    np.where(use_left, left_indices, right_indices),  # pyright: ignore[reportAny]
+                result_variance = (
+                    left_weights**2 * variance[left_indices]
+                    + right_weights**2 * variance[right_indices]
                 )
-                weights = cast(
-                    npt.NDArray[np.floating],
-                    np.where(use_left, left_weights, right_weights),  # pyright: ignore[reportAny]
-                )
-                result = self.from_variance_unchecked(
-                    weights**2 * variance[indices], new_shape
-                )
+                result = self.from_variance_unchecked(result_variance, new_shape)
                 result._raise_if_non_finite('Pairwise interpolation')
                 return result
             left_values = variance[left_indices]

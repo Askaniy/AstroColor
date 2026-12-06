@@ -18,7 +18,7 @@ from astrocolor.auxiliary import (
     repr_generator_2D,
     uniform_grid,
 )
-from astrocolor.core import nm_step, wavelength_nm_dtype
+from astrocolor.core import nm_red_limit, nm_step, wavelength_nm_dtype
 
 # === Auxiliary Utilities Tests ===
 
@@ -72,6 +72,22 @@ class TestWavelengthGrids:
         nm_min, nm_max = get_extremal_grid_endpoints(old_grid)
         new_grid = uniform_grid(nm_min, nm_max, nm_step, wavelength_nm_dtype)
         np.testing.assert_equal(old_grid, new_grid)
+
+    def test_uniform_grid_rejects_inverted_bounds(self):
+        with pytest.raises(ValueError, match='must not exceed'):
+            _ = uniform_grid(600, 400, nm_step, wavelength_nm_dtype)
+
+    def test_extremal_grid_rejects_empty_request(self):
+        with pytest.raises(ValueError, match='at least one'):
+            _ = get_extremal_grid_endpoints([])
+
+    def test_extremal_grid_rejects_non_finite_request(self):
+        with pytest.raises(ValueError, match='finite'):
+            _ = get_extremal_grid_endpoints([np.nan])
+
+    def test_extremal_grid_rejects_range_outside_the_upper_limit(self):
+        with pytest.raises(ValueError, match='empty after applying'):
+            _ = get_extremal_grid_endpoints([4e9], upper_limit=nm_red_limit)
 
 
 class TestParsing:

@@ -2,12 +2,11 @@
 Tests for piecewise-linear and log-log interpolation.
 """
 
-import warnings
-from typing import cast
-
 import numpy as np
 import numpy.typing as npt
+import pytest
 
+from astrocolor.errors import DuplicateWavelengthsError
 from astrocolor.interpolation import (
     interpolate,
     interpolate_linear,
@@ -29,6 +28,13 @@ class TestInterpolateLinear:
         np.testing.assert_allclose(y_new, expected)
         # Compare with np.interp() for the same region
         np.testing.assert_allclose(y_new, np.interp(x_new, x, y))
+
+    def test_scalar_x_new(self):
+        x = np.array([0.0, 1.0, 2.0, 3.0])
+        y = np.array([0.0, 1.0, 4.0, 9.0])
+        y_new = interpolate_linear(x, y, 1.5)
+        assert y_new.shape == (1,)
+        np.testing.assert_allclose(y_new, [2.5])
 
     # Extrapolation mode='nearest' (constant)
     def test_extrapolation_nearest(self):
@@ -134,32 +140,29 @@ class TestInterpolateLinear:
         np.testing.assert_allclose(y_const[0], y[0])  # pyright: ignore[reportAny]
         np.testing.assert_allclose(y_const[2], y[-1])  # pyright: ignore[reportAny]
 
-    def test_duplicate_x0_zero_dx_uses_the_left_segment(self):
-        # A duplicate pair has dx == 0. The interpolation fraction is defined
-        # as zero there, so the value stays at the right corner of that pair
-        # instead of producing inf/nan from a zero denominator.
+    @pytest.mark.parametrize('x_new', [
+        np.array([390., 400., 450., 500.]),
+        np.array([500.]),
+    ])
+    def test_duplicate_x_is_rejected_by_interpolate_linear(
+        self, x_new: npt.NDArray[np.floating]
+    ) -> None:
         x = np.array([400., 400., 500.])
         y = np.array([1., 2., 4.])
-        x_new = np.array([390., 400., 450., 500.])
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', RuntimeWarning)
-            left, right, weight_left, weight_right = interpolation_weights(x, y, x_new)
-            values = cast(
-                npt.NDArray[np.floating],
-                weight_left * y[left] + weight_right * y[right],
-            )
-        np.testing.assert_array_equal(left, [0, 1, 1, 1])
-        np.testing.assert_array_equal(right, [1, 2, 2, 2])
-        np.testing.assert_allclose(values, [1., 2., 2.88352847, 4.])
+        with pytest.raises(DuplicateWavelengthsError, match='interpolation'):
+            _ = interpolate_linear(x, y, x_new)
 
-    def test_duplicate_x0_with_non_positive_values_uses_the_zero_dx_guard(self):
+    def test_duplicate_x_is_rejected_by_interpolation_weights(self):
+        x = np.array([400., 500., 500.])
+        y = np.array([1., 2., 4.])
+        with pytest.raises(DuplicateWavelengthsError, match='interpolation'):
+            _ = interpolation_weights(x, y, np.array([390., 500.]))
+
+    def test_duplicate_x_is_rejected_by_interpolate(self):
         x = np.array([400., 400., 500.])
         y = np.array([-1., 2., 4.])
-        x_new = np.array([390., 400., 450., 500.])
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', RuntimeWarning)
-            values = interpolate(x, y, x_new)
-        np.testing.assert_allclose(values, [-1., 2., 2.88352847, 4.])
+        with pytest.raises(DuplicateWavelengthsError, match='interpolation'):
+            _ = interpolate(x, y, np.array([390., 400., 450., 500.]))
 
     # Existing test: full-range interpolation with both modes
     def test_full_range_interpolation(self):

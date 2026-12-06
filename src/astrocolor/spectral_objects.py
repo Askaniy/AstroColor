@@ -11,6 +11,7 @@ from typing import Self, cast, override
 
 import numpy as np
 import numpy.typing as npt
+from scipy.sparse import csr_matrix
 
 from .auxiliary import (
     grid_endpoints_preprocessing,
@@ -37,20 +38,28 @@ from .errors import (
     InconsistentAxesError,
     InconsistentDimensionError,
     InconsistentUncertaintySizeError,
+    SpectralAxisDimensionError,
     UnsupportedDimensionError,
     cube_uncertainty_ignored_warning,
     duplicate_wavelengths_warning,
+    empty_spectral_axis_warning,
     empty_spectral_intersection_operator_warning,
     empty_spectral_intersection_warning,
     erasing_correlations_warning,
     non_finite_values_warning,
+    red_limit_wavelengths_warning,
     uncertainty_loss_warning,
     unsorted_wavelengths_warning,
     zero_brightness_warning,
 )
 from .extrapolation import extrapolate
 from .interpolation import interpolate, interpolation_weights
-from .resampling import agglomerate, spectral_binning, spectral_binning_operator
+from .resampling import (
+    agglomerate,
+    spectral_binning,
+    spectral_binning_operator,
+    trapezoid_weights,
+)
 from .uncertainty import Uncertainty
 
 
@@ -58,7 +67,7 @@ def _extend_covariance(
     covariance: npt.NDArray[np.floating],
     old_wavelengths: npt.NDArray[np.integer | np.floating],
     new_wavelengths: npt.NDArray[np.integer | np.floating],
-    new_standard_deviation: npt.NDArray[np.floating] | None,
+    new_standard_deviation: npt.NDArray[np.floating],
 ) -> npt.NDArray[np.floating]:
     """
     Places an existing covariance block into an extended wavelength grid.
@@ -73,17 +82,126 @@ def _extend_covariance(
         or not np.array_equal(np.asarray(new_wavelengths)[old_indices], old_wavelengths)
     ):
         raise ValueError('The extended grid does not contain all original wavelengths')
+    new_mask = np.ones(new_wavelengths.size, dtype=bool)
+    new_mask[old_indices] = False
+    has_new = bool(np.any(new_mask))
+    old_size = old_wavelengths.size
+    new_size = new_wavelengths.size
+
+    # A shared (n, n) covariance stays shared while the new variances are
+    # spatially constant; otherwise it has to be broadcast over the spatial
+    # axes so every pixel keeps its own extrapolated variance.
+    if covariance.ndim == 2:
+        spatial_shape = new_standard_deviation.shape[1:]
+        if not spatial_shape:
+            extended = np.zeros((new_size, new_size), dtype=np.float64)
+            extended[np.ix_(old_indices, old_indices)] = covariance
+            if has_new:
+                extended[new_mask, new_mask] = new_standard_deviation[new_mask]**2
+            return extended
+        new_values = new_standard_deviation[new_mask]
+        pixel_count = int(np.prod(spatial_shape))
+        if pixel_count == 0:
+            extended = np.zeros((new_size, new_size), dtype=np.float64)
+            extended[np.ix_(old_indices, old_indices)] = covariance
+            return extended
+        flat_values = new_values.reshape((-1, pixel_count))
+        same_values = cast(npt.NDArray[np.bool_], flat_values == flat_values[:, :1])
+        if bool(np.all(same_values)):
+            extended = np.zeros((new_size, new_size), dtype=np.float64)
+            extended[np.ix_(old_indices, old_indices)] = covariance
+            if flat_values.shape[0]:
+                extended[new_mask, new_mask] = flat_values[:, 0]**2
+            return extended
+        extended = np.zeros((new_size, new_size, *spatial_shape), dtype=np.float64)
+        shared_block = np.broadcast_to(
+            covariance.reshape(
+                (old_size, old_size, *((1,) * len(spatial_shape)))
+            ),
+            (old_size, old_size, *spatial_shape),
+        )
+        extended[np.ix_(old_indices, old_indices)] = shared_block
+        if has_new:
+            extended[new_mask, new_mask] = new_standard_deviation[new_mask]**2
+        return extended
+
     spatial_shape = covariance.shape[2:]
     extended = np.zeros(
-        (new_wavelengths.size, new_wavelengths.size, *spatial_shape),
+        (new_size, new_size, *spatial_shape),
         dtype=np.float64,
     )
     extended[np.ix_(old_indices, old_indices)] = covariance
-    new_mask = np.ones(new_wavelengths.size, dtype=bool)
-    new_mask[old_indices] = False
-    if new_standard_deviation is not None and np.any(new_mask):
+    if has_new:
         extended[new_mask, new_mask] = new_standard_deviation[new_mask]**2
     return extended
+
+
+def _merge_duplicate_wavelengths(
+    wavelength_nm: npt.NDArray[np.integer | np.floating],
+    spectral_dist: npt.NDArray[np.floating],
+    uncertainty: Uncertainty | None,
+) -> tuple[
+    npt.NDArray[np.integer | np.floating],
+    npt.NDArray[np.floating],
+    Uncertainty | None,
+]:
+    """
+    Merges exact duplicate wavelengths by averaging their values before resampling.
+
+    Duplicate samples are indistinguishable on the spectral axis. Merging leaves
+    a strictly increasing axis, so the resampling stage never receives a
+    zero-width interval. The same linear operator is applied to the values and
+    the uncertainty, so correlations survive.
+    """
+    size = wavelength_nm.size
+    changes = cast(npt.NDArray[np.bool_], np.diff(wavelength_nm) != 0)
+    starts = cast(
+        npt.NDArray[np.integer],
+        np.concatenate((
+            np.array([0], dtype=np.intp),
+            np.flatnonzero(changes) + 1,
+        )),
+    )
+    if starts.size == size:
+        return wavelength_nm, spectral_dist, uncertainty
+    group_sizes = cast(npt.NDArray[np.integer], np.diff(np.append(starts, size)))
+    group_ids = cast(
+        npt.NDArray[np.integer],
+        np.repeat(np.arange(starts.size), group_sizes),
+    )
+    merge = csr_matrix(
+        (
+            1. / np.asarray(group_sizes[group_ids], dtype=np.float64),
+            (group_ids, np.arange(size, dtype=np.intp)),
+        ),
+        shape=(starts.size, size),
+    )
+    merged_values = cast(
+        npt.NDArray[np.floating],
+        np.asarray(merge @ spectral_dist.reshape(size, -1), dtype=np.float64),
+    ).reshape((starts.size, *spectral_dist.shape[1:]))
+    merged_uncertainty = uncertainty
+    if uncertainty is not None:
+        if uncertainty.is_covariance:
+            merged_uncertainty = uncertainty.propagate(merge)
+        else:
+            variance = uncertainty.variance
+            merged_variance = cast(
+                npt.NDArray[np.floating],
+                np.asarray(
+                    merge.multiply(merge) @ variance.reshape(size, -1),
+                    dtype=np.float64,
+                ),
+            ).reshape((starts.size, *variance.shape[1:]))
+            merged_uncertainty = Uncertainty.from_variance_unchecked(
+                merged_variance,
+                (starts.size, *variance.shape[1:]),
+            )
+    return (
+        wavelength_nm[starts],
+        merged_values,
+        merged_uncertainty,
+    )
 
 
 class SpectralObject(SpectralAxisObject):
@@ -142,8 +260,14 @@ class SpectralObject(SpectralAxisObject):
             non_finite_values_warning('spectral_dist', name)
         # Spectral axis check
         nm: npt.NDArray[np.integer | np.floating] = np.array(wavelength_nm) # numpy decides int or float
+        if nm.ndim != 1:
+            raise SpectralAxisDimensionError(nm.ndim, name)
         if (len_nm := nm.size) != (len_values := len(sd)):
             raise InconsistentAxesError(len_nm, len_values, name)
+        if nm.size == 0:
+            empty_spectral_axis_warning(name)
+            self._set_stub(sd.shape[1:], name)
+            return
         # Uncertainty check. The global flag is applied here, so warn only when
         # there is actually something to discard.
         if uncertainty is None:
@@ -161,12 +285,8 @@ class SpectralObject(SpectralAxisObject):
             sd = sd[finite_nm]
             if uncertainty_obj is not None:
                 uncertainty_obj = uncertainty_obj.select(finite_nm)
-            len_values = len(sd)
-            if len_values == 0:
-                stub = self.stub(name)
-                self.wavelength_nm = stub.wavelength_nm
-                self.spectral_dist = stub.spectral_dist
-                self.uncertainty = stub.uncertainty
+            if sd.size == 0:
+                self._set_stub(sd.shape[1:], name)
                 return
         # Perf: one `np.diff` allocation serves both axis checks and the grid
         # classification below; `.min()` avoids two temporary boolean arrays on
@@ -181,17 +301,28 @@ class SpectralObject(SpectralAxisObject):
             if uncertainty_obj is not None:
                 uncertainty_obj = uncertainty_obj.select(order)
             diff = np.diff(nm)
-        # Duplicates survive sorting and make the resampling ambiguous.
-        if diff.size and diff.min() == 0:
-            duplicate_wavelengths_warning(name)
-        # Red limit check
+        # Red-limit check: wavelengths above it would overflow the squared
+        # wavelength conversion, so they are removed before resampling.
         if nm[-1] > nm_red_limit:
-            mask = np.where(nm < nm_red_limit + nm_step)[0] # with reserve to be averaged
+            mask = nm <= nm_red_limit
+            red_limit_wavelengths_warning(
+                int(nm.size - np.count_nonzero(mask)), nm_red_limit, name
+            )
             nm = nm[mask]
             sd = sd[mask]
+            if nm.size == 0:
+                self._set_stub(sd.shape[1:], name)
+                return
             if uncertainty_obj is not None:
                 uncertainty_obj = uncertainty_obj.select(mask)
             diff = np.diff(nm)
+        # Exact duplicates create zero-width intervals, so average them before
+        # choosing a resampling path; the dense binning branch must never see
+        # an interval of length zero.
+        if diff.size and diff.min() == 0:
+            nm, sd, uncertainty_obj = _merge_duplicate_wavelengths(nm, sd, uncertainty_obj)
+            diff = np.diff(nm)
+            duplicate_wavelengths_warning(name)
         # Standard deviations are only needed when downscaling cannot use the covariance.
         nm_0 = cast(float, nm[0])
         nm_1 = cast(float, nm[-1])
@@ -212,21 +343,19 @@ class SpectralObject(SpectralAxisObject):
                 line = self.monochromatic(cast(float, nm[i]))
                 line = line.determine_at_trusted_wavelengths(nm_uniform)
                 kernel_matrix[:, i] = np.asarray(line.spectral_dist).reshape(nm_uniform.size, -1)[:, 0]
-            self.wavelength_nm: npt.NDArray[np.integer] = nm_uniform
-            self.spectral_dist: npt.NDArray[np.floating] = cast(
+            sd = cast(
                 npt.NDArray[np.floating],
                 np.einsum('mi,i...->m...', kernel_matrix, sd),
             )
-            self.uncertainty = None
             if uncertainty_obj is not None:
-                self.uncertainty = uncertainty_obj.propagate(kernel_matrix)
+                uncertainty_obj = uncertainty_obj.propagate(kernel_matrix)
         else:
             # Spectral grid check to be a uniform 5 nm grid
             if np.all(cast(npt.NDArray[np.bool], diff == nm_step)) and nm_0 % nm_step == 0:
                 nm_uniform = cast(npt.NDArray[np.integer], nm)
             else:
                 nm_uniform = self.uniform_grid(nm_0, nm_1)
-                if diff.mean() >= self.nm_step:
+                if diff.size and diff.mean() >= self.nm_step:
                     # Option 1: loose spectral grid. Merge adjacent samples
                     # while their separation is below half the output step.
                     # This handles a short segment anywhere in the spectrum,
@@ -281,16 +410,45 @@ class SpectralObject(SpectralAxisObject):
                                 left, right, weight_left, weight_right, self.name
                             )
                 elif nm[-1] - nm[0] < 2 * nm_step:
-                    # Option 2: a very narrow spectrum
-                    template = self.monochromatic(cast(float, np.average(nm, weights=sd)))
+                    # Option 2: a very narrow spectrum. A single sample is
+                    # integrated by the rectangle rule, matching integrate();
+                    # wider input uses the trapezoidal rule.
+                    if nm.size == 1:
+                        template = self.monochromatic(nm_0)
+                        integral = sd * nm_step
+                        quadratic_weights = np.ones(1, dtype=np.float64)
+                        quadratic_step = float(nm_step)
+                    else:
+                        # The output grid is common to all spatial pixels, so
+                        # one brightness-weighted center is used for the whole
+                        # object. Absolute brightness keeps the center stable
+                        # for signed profiles and avoids cancellation in sets.
+                        center_weights = cast(npt.NDArray[np.floating], np.abs(sd))
+                        if center_weights.ndim > 1:
+                            center_weights = np.sum(
+                                center_weights,
+                                axis=tuple(range(1, center_weights.ndim)),
+                            )
+                        if np.any(center_weights):
+                            center = cast(float, np.average(nm, weights=center_weights))
+                        else:
+                            center = cast(float, np.mean(nm))
+                        template = self.monochromatic(center)
+                        # The quadrature weights belong to the spectral axis.
+                        # `einsum` keeps them aligned with that axis for sets
+                        # and cubes, without mixing in the spatial axes.
+                        quadratic_weights = trapezoid_weights(nm)
+                        integral = cast(
+                            npt.NDArray[np.floating],
+                            np.einsum('i,i...->...', quadratic_weights, sd),
+                        )
+                        quadratic_step = 1.
                     nm_uniform = template.wavelength_nm
-                    integral = cast(npt.NDArray[np.floating], np.sum(0.5 * (sd[:-1] + sd[1:]) * diff, axis=0)) # Trapezoidal rule
                     sd = cast(npt.NDArray[np.floating], template.spectral_dist * integral)
                     if uncertainty_obj is not None:
-                        weights = np.zeros(nm.size, dtype=np.float64)
-                        weights[:-1] += 0.5 * diff
-                        weights[1:] += 0.5 * diff
-                        quadratic = uncertainty_obj.integrate(weights)
+                        quadratic = uncertainty_obj.integrate(
+                            quadratic_weights, step=quadratic_step
+                        )
                         template_sd = template.spectral_dist
                         covariance = cast(
                             npt.NDArray[np.floating],
@@ -309,9 +467,27 @@ class SpectralObject(SpectralAxisObject):
                         operator = spectral_binning_operator(nm, nm_uniform, nm_step, diff)
                         uncertainty_obj = uncertainty_obj.propagate(operator)
                     sd, _ = spectral_binning(nm, sd, None, nm_uniform, nm_step, diff)
-            self.wavelength_nm = nm_uniform
-            self.spectral_dist = sd
-            self.uncertainty = uncertainty_obj
+        # A kernel or an expanded uniform grid can cross the red limit even
+        # when every input wavelength was inside it, so enforce the invariant
+        # on the final output grid as well.
+        nm_uniform_array = np.asarray(nm_uniform)
+        if nm_uniform_array.size and nm_uniform_array[-1] > nm_red_limit:
+            mask = nm_uniform_array <= nm_red_limit
+            red_limit_wavelengths_warning(
+                int(nm_uniform_array.size - np.count_nonzero(mask)),
+                nm_red_limit,
+                name,
+            )
+            nm_uniform = nm_uniform_array[mask]
+            sd = cast(npt.NDArray[np.floating], sd[mask])
+            if uncertainty_obj is not None:
+                uncertainty_obj = uncertainty_obj.select(mask)
+            if nm_uniform.size == 0:
+                self._set_stub(sd.shape[1:], name)
+                return
+        self.wavelength_nm = nm_uniform
+        self.spectral_dist = sd
+        self.uncertainty = uncertainty_obj
 
         # Negative brightness values are intentionally preserved. Filter profiles
         # may have a negative lobe: for example the Stiles & Burch (1955) 2-degree
@@ -324,6 +500,16 @@ class SpectralObject(SpectralAxisObject):
     def stub(cls, name: object = None) -> Self:
         """ Initializes an object in case of the data problems """
         return cls((555,), np.zeros((1,) * cls.ndim), name=name)
+
+    def _set_stub(self, spatial_shape: tuple[int, ...], name: object) -> None:
+        """ Replaces this object with a stub preserving its spatial shape. """
+        stub = self.stub(name)
+        self.wavelength_nm: npt.NDArray[np.integer] = stub.wavelength_nm
+        self.spectral_dist: npt.NDArray[np.floating] = cast(
+            npt.NDArray[np.floating],
+            np.zeros((1, *spatial_shape), dtype=spectral_dist_dtype),
+        )
+        self.uncertainty = None
 
     @classmethod
     def monochromatic(
@@ -339,6 +525,11 @@ class SpectralObject(SpectralAxisObject):
         The input intensity must be one dimension lower than the class dimension
         (float for Spectrum, 1D for SpectralSet, 2D for SpectralCube).
         If the intensity value is a float, the result will be uniform along the spatial axes.
+
+        The optional `standard_deviation` is the uncertainty of the line
+        integral, not of the spectral density: the rectangle-rule integral of
+        the returned standard deviation equals the supplied value per spatial
+        pixel.
 
         Make sure you use the rectangle method for integration,
         otherwise the intensity would not conserve.
@@ -390,7 +581,7 @@ class SpectralObject(SpectralAxisObject):
                 raise UnsupportedDimensionError(cls.ndim, name)
         std1 = None
         if std0 is not None:
-            std1 = sd1 * sd0 / nm_step
+            std1 = sd1 * std0 / nm_step
         sd1 = sd1 * sd0 / nm_step
         return cls._from_computed_arrays(nm1, sd1, std1, name)
 
@@ -560,15 +751,16 @@ class SpectralObject(SpectralAxisObject):
         extrapolating only when the range extends beyond the current grid.
         Does not clip the result. See `get_spectrometry()` for the general case.
         """
-        requested_wavelengths = np.asarray(requested_wavelengths)
+        requested_wavelengths = np.atleast_1d(np.asarray(requested_wavelengths))
+        if requested_wavelengths.size == 0:
+            raise ValueError('The requested wavelength grid must contain at least one wavelength')
         old_wavelengths = self.wavelength_nm
         old_uncertainty = self.uncertainty
         # No resampling or extrapolation is needed. Keeping the original
         # covariance here is important: get_spectrometry(clip=True)
         # clips the result afterwards, and its slicing preserves correlations.
         if (
-            requested_wavelengths.size > 0
-            and requested_wavelengths[0] >= old_wavelengths[0]
+            requested_wavelengths[0] >= old_wavelengths[0]
             and requested_wavelengths[-1] <= old_wavelengths[-1]
         ):
             output = copy(self)
@@ -597,13 +789,14 @@ class SpectralObject(SpectralAxisObject):
                 covariance = _extend_covariance(
                     old_uncertainty.covariance_input(), old_wavelengths, nm, std
                 )
-                obj.uncertainty = Uncertainty.from_covariance(covariance, br.shape, self.name)
             except ValueError:
                 # Defensive fallback: the grid mapping is not exact, so the
                 # extrapolated points cannot be placed into the old block.
                 if not is_diagonal(old_uncertainty.covariance_input()):
                     erasing_correlations_warning(self.name)
                 obj.uncertainty = Uncertainty.from_standard_deviation(std, br.shape, self.name)
+            else:
+                obj.uncertainty = Uncertainty.from_covariance(covariance, br.shape, self.name)
         return obj
 
     def zero_edged(self) -> Self:
@@ -641,7 +834,20 @@ class SpectralObject(SpectralAxisObject):
         """
         if self.spectral_size == 0:
             return  # an empty set has no edges
-        is_stub = self.spectral_size == 1  # stub objects have a single spectral point
+        if self.spectral_size == 1:
+            if not cast(npt.NDArray[np.floating], self.spectral_dist[0]).any():
+                return  # a zero stub already has zero edges
+            # There is no local step to continue, so use the fixed grid step.
+            edge = cast(int, self.wavelength_nm[0])
+            left = np.array([edge - nm_step], dtype=self.wavelength_nm.dtype)
+            right = np.array([edge + nm_step], dtype=self.wavelength_nm.dtype)
+            self.wavelength_nm = np.concatenate((left, self.wavelength_nm, right))
+            zeros = np.zeros((1, *self.spatial_shape), dtype=self.spectral_dist.dtype)
+            self.spectral_dist = np.concatenate((zeros, self.spectral_dist, zeros), axis=0)
+            if self.uncertainty is not None:
+                self.uncertainty = self.uncertainty.pad_spectral(left=True)
+                self.uncertainty = self.uncertainty.pad_spectral(left=False)
+            return
         # - Left edge (index 0 along spectral axis)
         sd_0 = cast(npt.NDArray[np.floating], self.spectral_dist[0])
         if sd_0.any():
@@ -654,7 +860,7 @@ class SpectralObject(SpectralAxisObject):
             self.spectral_dist = np.concatenate((zeros_left[np.newaxis], self.spectral_dist), axis=0)
             if self.uncertainty is not None:
                 self.uncertainty = self.uncertainty.pad_spectral(left=True)
-        elif not is_stub:
+        else:
             sd_1 = cast(npt.NDArray[np.floating], self.spectral_dist[1])
             if not sd_1.any():
                 # Consecutive zeros on the left -> trim back to exactly one
@@ -682,7 +888,7 @@ class SpectralObject(SpectralAxisObject):
             self.spectral_dist = np.concatenate((self.spectral_dist, zeros_right[np.newaxis]), axis=0)
             if self.uncertainty is not None:
                 self.uncertainty = self.uncertainty.pad_spectral(left=False)
-        elif not is_stub:
+        else:
             sd_2 = cast(npt.NDArray[np.floating], self.spectral_dist[-2])
             if not sd_2.any():
                 # Consecutive zeros on the right -> trim back to exactly one

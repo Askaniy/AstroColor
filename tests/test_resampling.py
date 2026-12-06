@@ -5,6 +5,7 @@ Tests for spectral resampling.
 import numpy as np
 import pytest
 
+from astrocolor.errors import DuplicateWavelengthsError
 from astrocolor.resampling import spectral_binning, spectral_binning_operator
 
 # === Resampling Tests ===
@@ -24,6 +25,14 @@ class TestSpectralBinning:
         x_diff = np.diff(x)
         y_new, _ = spectral_binning(x, y, None, x_new, step, x_diff)
         np.testing.assert_allclose(y_new, x_new / 100, rtol=0.1)
+
+    def test_duplicate_x_is_rejected(self):
+        x = np.array([400., 400., 405.])
+        y = np.array([1., 2., 3.])
+        x_new = np.array([400., 405.])
+        x_diff = np.diff(x)
+        with pytest.raises(DuplicateWavelengthsError, match='spectral binning'):
+            _ = spectral_binning(x, y, None, x_new, 5., x_diff)
 
     def test_partial_segments_are_integrated_exactly(self):
         x = np.array([0., 10.])

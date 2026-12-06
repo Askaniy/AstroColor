@@ -73,6 +73,73 @@ def test_interpolate_linear_promotes_to_covariance():
     assert obj.uncertainty.nbytes > std.nbytes
 
 
+def test_propagate_pairwise_one_source_stays_compact_with_spatial_weights() -> None:
+    uncertainty = Uncertainty.from_standard_deviation(np.full((5, 2), 0.1))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.ones((4, 2))
+    weight_right = np.zeros((4, 2))
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert not result.is_covariance
+    assert result.covariance_input().shape == (4, 2)
+    np.testing.assert_allclose(result.standard_deviation, 0.1)
+
+
+def test_propagate_pairwise_one_source_supports_mixed_pixels() -> None:
+    uncertainty = Uncertainty.from_standard_deviation(np.full((5, 2), 0.1))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.array([
+        [1., 0.],
+        [1., 0.],
+        [1., 0.],
+        [1., 0.],
+    ])
+    weight_right = np.array([
+        [0., 1.],
+        [0., 1.],
+        [0., 1.],
+        [0., 1.],
+    ])
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert not result.is_covariance
+    assert result.covariance_input().shape == (4, 2)
+    np.testing.assert_allclose(result.standard_deviation, 0.1)
+
+
+def test_propagate_pairwise_one_source_with_one_spatial_pixel_stays_compact() -> None:
+    uncertainty = Uncertainty.from_standard_deviation(np.full((5, 1), 0.1))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.ones((4, 1))
+    weight_right = np.zeros((4, 1))
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert not result.is_covariance
+    assert result.covariance_input().shape == (4, 1)
+    np.testing.assert_allclose(result.standard_deviation, 0.1)
+
+
+def test_propagate_pairwise_two_sources_promotes_to_covariance() -> None:
+    uncertainty = Uncertainty.from_standard_deviation(np.full((5, 2), 0.1))
+    left = np.array([0, 1, 2, 3])
+    right = np.array([1, 2, 3, 4])
+    weight_left = np.full((4, 2), 0.5)
+    weight_right = np.full((4, 2), 0.5)
+
+    result = uncertainty.propagate_pairwise(left, right, weight_left, weight_right)
+
+    assert result.is_covariance
+    assert result.covariance_input().shape == (4, 4, 2)
+    assert result.standard_deviation is not None
+    np.testing.assert_allclose(result.standard_deviation, sqrt(0.005))
+
+
 def test_full_covariance_input_roundtrip():
     nm = np.arange(500, 521, 5)
     covariance = np.diag(np.full(nm.size, 0.01))

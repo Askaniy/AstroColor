@@ -43,12 +43,20 @@ def get_extremal_grid_endpoints(
     - Tuple of (v_min, v_max) clamped to [0, upper_limit].
     """
     grid = np.asarray(requested_grid, dtype=np.float64)
+    if grid.size == 0:
+        raise ValueError('The requested grid must contain at least one value')
+    if not np.all(np.isfinite(grid)):
+        raise ValueError('The requested grid must contain only finite values')
     v_min = float(np.min(grid))
     v_max = float(np.max(grid))
     if lower_limit is not None:
         v_min = max(v_min, lower_limit)
     if upper_limit is not None:
         v_max = min(v_max, upper_limit)
+    if v_min > v_max:
+        raise ValueError(
+            f'The requested range is empty after applying the limits [{v_min}, {v_max}]'
+        )
     return v_min, v_max
 
 def grid_endpoints_preprocessing(
@@ -87,6 +95,8 @@ def uniform_grid(
     - Array of integer values on a uniform grid.
     """
     start, end = grid_endpoints_preprocessing(start, end, step)
+    if start > end:
+        raise ValueError(f'start ({start}) must not exceed end ({end})')
     return np.arange(start, end + step, step, dtype=dtype)
 
 def integrate(

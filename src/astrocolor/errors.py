@@ -56,6 +56,16 @@ class InconsistentAxesError(AstroColorError, ValueError):
         msg = f'The spectral axis size does not match the spectral distribution size ({len_nm} vs {len_values})'
         super().__init__(msg + _name_suffix(name) + '.')
 
+class DuplicateWavelengthsError(AstroColorError, ValueError):
+    def __init__(self, operation: str, name: object = None):
+        msg = f'Duplicate wavelengths are not allowed for {operation}; merge them first'
+        super().__init__(msg + _name_suffix(name) + '.')
+
+class SpectralAxisDimensionError(AstroColorError, ValueError):
+    def __init__(self, ndim_received: int, name: object = None):
+        msg = f'The wavelength axis must be one-dimensional, not {ndim_received}D'
+        super().__init__(msg + _name_suffix(name) + '.')
+
 class InconsistentUncertaintySizeError(AstroColorError, ValueError):
     def __init__(self, len_error: int, len_values: int, name: object = None):
         msg = f'The uncertainty array size does not match the spectral distribution size ({len_error} vs {len_values})'
@@ -233,7 +243,7 @@ class SpatialAxisWarning(UserWarning):
     """ The spatial (brightness) axis is empty or degenerate. """
 
 def empty_spatial_axis_warning(name: object = None) -> None:
-    msg = f'No spectral distribution data{_name_suffix(name)}. Spectrum stub object was created.'
+    msg = f'No spectral distribution data{_name_suffix(name)}. The spatial axis is empty.'
     _warn(msg, SpatialAxisWarning)
 
 def zero_brightness_warning(name: object = None) -> None:
@@ -248,12 +258,18 @@ def unsorted_wavelengths_warning(name: object = None) -> None:
     _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
 def duplicate_wavelengths_warning(name: object = None) -> None:
-    msg = 'Duplicate wavelengths detected; resampling will merge the corresponding points'
+    msg = 'Duplicate wavelengths detected; the corresponding samples were merged'
     _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
 def empty_spectral_axis_warning(name: object = None) -> None:
-    msg = f'No wavelength data{_name_suffix(name)}. Spectrum stub object was created.'
+    msg = f'No wavelength data{_name_suffix(name)}. The spectral axis is empty.'
     _warn(msg, SpectralAxisWarning)
+
+def red_limit_wavelengths_warning(count: int, limit: int, name: object = None) -> None:
+    noun = 'point' if count == 1 else 'points'
+    verb = 'was' if count == 1 else 'were'
+    msg = f'{count} wavelength {noun} above the red limit ({limit} nm) {verb} removed'
+    _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
 def empty_spectral_intersection_warning(
     nm0: int,

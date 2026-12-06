@@ -8,7 +8,11 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from astrocolor.extrapolation import _robust_log_slope  # pyright: ignore[reportPrivateUsage]
+from astrocolor import SpectralSet, Spectrum
+from astrocolor.extrapolation import (
+    _extrapolation_std,  # pyright: ignore[reportPrivateUsage]
+    _robust_log_slope,  # pyright: ignore[reportPrivateUsage]
+)
 
 # === Extrapolation Tests ===
 
@@ -122,3 +126,69 @@ class TestRobustLogSlope:
         assert with_error is not None and without_error is not None
         np.testing.assert_array_equal(with_error[0], without_error[0])
         assert without_error[1] is None
+
+
+def test_negative_edge_keeps_its_uncertainty() -> None:
+    """ A constant tail from a negative edge must keep sigma_edge, not scale it. """
+    spectrum = Spectrum(
+        [500., 505., 510.], [-2., -2., -2.], [0.1, 0.1, 0.1]
+    )
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+    assert result.standard_deviation is not None
+    np.testing.assert_allclose(result.standard_deviation, np.full(requested.size, 0.1))
+
+
+def test_mixed_positive_and_negative_edges_keep_uncertainty() -> None:
+    """ Positive and negative pixels in one set must not share the scaling bug. """
+    nm = np.array([500., 505., 510.])
+    values = np.column_stack((np.full(nm.size, 2.), np.full(nm.size, -2.)))
+    std = np.full(values.shape, 0.1)
+    spectral_set = SpectralSet(nm, values, std)
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+    result = spectral_set.determine_at_trusted_wavelengths(requested)
+    assert result.standard_deviation is not None
+    assert result.standard_deviation.shape == (requested.size, 2)
+    np.testing.assert_allclose(
+        result.standard_deviation, np.full((requested.size, 2), 0.1)
+    )
+
+
+def test_non_positive_edge_ignores_slope_uncertainty() -> None:
+    """ A constant negative edge must not receive the power-law slope term. """
+    result = _extrapolation_std(
+        np.array([0.1]),
+        np.array([-2.]),
+        np.full((3, 1), -2.),
+        500.,
+        np.array([490., 500., 510.]),
+        slope_std=np.array([0.5]),
+    )
+    np.testing.assert_allclose(result, np.full((3, 1), 0.1))
+
+
+def test_zero_std_keeps_model_slope_uncertainty() -> None:
+    """ Zero measurement error does not make a non-power-law tail exact. """
+    spectrum = Spectrum([500., 505., 510.], [1., 2., 3.], [0., 0., 0.])
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+    assert result.uncertainty is not None
+    assert result.standard_deviation is not None
+    tail_std = result.standard_deviation[[0, 1, 5, 6]]
+    assert np.all(tail_std > 0.)
+
+
+def test_zero_std_exact_tail_keeps_a_zero_uncertainty_object() -> None:
+    """ A zero std array stays an uncertainty object, even when the tail is exact. """
+    spectrum = Spectrum([500., 505., 510.], [2., 2., 2.], [0., 0., 0.])
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+    assert result.uncertainty is not None
+    assert result.standard_deviation is not None
+    np.testing.assert_array_equal(result.standard_deviation, np.zeros(requested.size))
+
+
+def test_none_std_still_means_no_uncertainty() -> None:
+    spectrum = Spectrum([500., 505., 510.], [1., 2., 3.])
+    requested = np.array([490., 495., 500., 505., 510., 515., 520.])
+    assert spectrum.determine_at_trusted_wavelengths(requested).uncertainty is None

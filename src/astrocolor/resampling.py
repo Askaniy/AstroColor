@@ -9,6 +9,8 @@ import numpy as np
 import numpy.typing as npt
 from scipy.sparse import csr_matrix
 
+from .errors import DuplicateWavelengthsError
+
 
 def _spectral_binning_edges(
     x: npt.NDArray[np.integer | np.floating],
@@ -22,6 +24,8 @@ def _spectral_binning_edges(
     `intervals[k]` is the input segment containing edge `k`, and `fractions[k]`
     is its relative position inside that segment. Values outside the input
     range are linearly extrapolated through the first or last segment.
+    `x` must be sorted and strictly increasing; duplicate wavelengths are
+    rejected because they create zero-width intervals.
     """
     x = np.asarray(x, dtype=np.float64)
     x_new = np.asarray(x_new, dtype=np.float64)
@@ -33,6 +37,9 @@ def _spectral_binning_edges(
         raise ValueError(
             f'x_diff must contain {n - 1} intervals, not {x_diff.size}'
         )
+    duplicates = cast(npt.NDArray[np.bool_], x[1:] == x[:-1])
+    if np.any(duplicates):
+        raise DuplicateWavelengthsError('spectral binning')
     edges = np.empty(x_new.size + 1, dtype=np.float64)
     edges[:-1] = x_new - 0.5 * step
     edges[-1] = x_new[-1] + 0.5 * step
@@ -159,8 +166,7 @@ def spectral_binning_matrix(
     x: npt.NDArray[np.integer | np.floating],
     x_new: npt.NDArray[np.integer | np.floating],
     step: float,
-    x_diff: npt.NDArray[np.integer | np.floating],
-    n: int
+    x_diff: npt.NDArray[np.integer | np.floating]
 ) -> npt.NDArray[np.floating]:
     """
     Builds the dense form of `spectral_binning_operator()`: `y_new = A @ y`.
@@ -170,7 +176,6 @@ def spectral_binning_matrix(
     intermediate `n x n` identity matrix. Use `spectral_binning_operator()`
     when only the action of the operator is needed.
     """
-    del n  # kept in the signature for backward compatibility
     return cast(
         npt.NDArray[np.floating],
         spectral_binning_operator(x, x_new, step, x_diff).toarray(),

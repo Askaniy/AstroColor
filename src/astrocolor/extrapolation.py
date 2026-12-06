@@ -241,18 +241,23 @@ def _extrapolation_std(
     Adds the edge-value and slope terms of the log-log tail uncertainty.
 
     The edge value contributes `sigma_edge * y_new / y_edge`; an uncertain
-    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. A zero edge stays
-    exactly zero with zero uncertainty; a non-positive edge is continued as a
-    constant and keeps its uncertainty.
+    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. The slope term is
+    model uncertainty: it is independent of `y_std_edge` and is not masked by a
+    zero measurement error. A zero edge stays exactly zero with zero
+    uncertainty; a non-positive edge is continued as a constant and keeps its
+    uncertainty.
     """
-    ratio = y_new / np.where(y_edge > 0, y_edge, 1.)
+    positive_edge = y_edge > 0
+    ratio = np.ones_like(y_new, dtype=np.float64)
+    _ = np.divide(y_new, y_edge, out=ratio, where=positive_edge)
     variance = (y_std_edge * ratio)**2
     if slope_std is not None:
         extra = (1,) * (y_new.ndim - 1)
         safe_x = np.where(np.asarray(x_new) > 0, x_new, x_edge)
         delta = np.log(safe_x / x_edge).reshape((-1, *extra))
         safe_slope_std = np.where(np.isfinite(slope_std), slope_std, 0.)
-        variance += (y_new * delta * safe_slope_std)**2
+        slope_variance = (y_new * delta * safe_slope_std)**2
+        variance += np.where(positive_edge, slope_variance, 0.)
     result = np.sqrt(variance)
     return np.where(y_edge == 0, 0., result)  # pyright: ignore[reportAny]
 
@@ -302,6 +307,12 @@ def extrapolate(
     filter profile). A non-positive edge is continued as a constant. For a
     positive edge, the tail follows the robust edge slope and its uncertainty
     includes the relative edge error and the slope term.
+
+    The slope term is a model uncertainty of the power-law tail, not a
+    measurement error: it is added even when the input standard deviation is
+    zero. A zero `y_std` array therefore stays a valid `Uncertainty` object; it
+    is never silently replaced with `None`. Only an input `y_std` of `None`
+    means that no uncertainty is tracked at all.
     """
     x = np.asarray(x)
     y = np.asarray(y)
@@ -318,8 +329,6 @@ def extrapolate(
         if y_std is not None:
             y_std_edge = cast(npt.NDArray[np.floating], np.asarray(y_std[0]))  # pyright: ignore[reportAny]
             y_std_tail = np.broadcast_to(y_std_edge, (x_tail.size, *spatial_shape)).copy()
-            if y_std_tail.sum() == 0:
-                y_std_tail = None
         return x_tail, y_tail, y_std_tail
     # Perf: concatenate blocks once instead of repeated np.append copies.
     x_blocks: list[npt.NDArray[np.integer | np.floating]] = []
@@ -362,6 +371,4 @@ def extrapolate(
     y_std_out = None
     if y_std is not None:
         y_std_out = np.concatenate(y_std_blocks, axis=0)
-    if y_std_out is not None and y_std_out.sum() == 0:
-        y_std_out = None
     return x_out, y_out, y_std_out

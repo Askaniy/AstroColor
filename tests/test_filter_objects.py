@@ -9,6 +9,7 @@ from astrocolor.errors import (
     NonFiniteFilterProfileError,
     NonFiniteFilterWavelengthError,
     NonPositiveFilterIntegralError,
+    SpectralAxisWarning,
 )
 
 # Ten profiles bundled with the package: CIE color matching functions,
@@ -372,6 +373,73 @@ class TestFilterProfileValidation:
     def test_zero_profile_is_rejected(self):
         with pytest.raises(NonPositiveFilterIntegralError, match='positive'):
             _ = ac.Filter([500, 505, 510], [0., 0., 0.], name='zero')
+
+    def test_narrow_zero_profile_is_rejected(self):
+        with pytest.raises(NonPositiveFilterIntegralError, match='positive'):
+            _ = ac.Filter([400., 401.], [0., 0.], name='narrow zero')
+
+    def test_narrow_zero_column_in_filter_set_is_rejected(self):
+        with pytest.raises(NonPositiveFilterIntegralError, match='positive'):
+            _ = ac.FilterSet([400., 401.], np.zeros((2, 2)), name='narrow zero column')
+
+    def test_narrow_filter_set_is_normalized(self):
+        profiles = np.array([
+            [1., 10.],
+            [2., 20.],
+            [3., 30.],
+        ])
+        filter_set = ac.FilterSet([400., 400.3, 401.], profiles)
+        np.testing.assert_allclose(filter_set.integrate(), np.ones(2))
+
+    def test_duplicate_wavelengths_are_averaged(self):
+        with pytest.warns(SpectralAxisWarning):
+            profile = ac.Filter([400., 400., 405., 410.], [1., 2., 3., 4.])
+        assert np.all(np.isfinite(profile.spectral_dist))
+        assert profile.is_zero_edged()
+        np.testing.assert_allclose(profile.integrate(), 1.)
+
+    def test_duplicate_wavelengths_in_filter_set_are_averaged(self):
+        profiles = np.array([
+            [1., 10.],
+            [2., 20.],
+            [3., 30.],
+            [4., 40.],
+        ])
+        with pytest.warns(SpectralAxisWarning):
+            filter_set = ac.FilterSet([400., 400., 405., 410.], profiles)
+        assert np.all(np.isfinite(filter_set.spectral_dist))
+        np.testing.assert_allclose(filter_set.integrate(), np.ones(2))
+
+    def test_single_point_filter_gets_zero_edges(self):
+        profile = ac.Filter([500.], [1.])
+        np.testing.assert_array_equal(profile.wavelength_nm, [495, 500, 505])
+        np.testing.assert_allclose(profile.spectral_dist, [0., 0.2, 0.])
+        assert profile.is_zero_edged()
+        np.testing.assert_allclose(profile.integrate(), 1.)
+
+    def test_single_point_filter_set_gets_zero_edges(self):
+        filter_set = ac.FilterSet([500.], np.array([[1., 2.]]))
+        np.testing.assert_array_equal(filter_set.wavelength_nm, [495, 500, 505])
+        np.testing.assert_allclose(filter_set.integrate(), np.ones(2))
+        assert filter_set.is_zero_edged()
+
+    def test_single_point_zero_filter_is_rejected(self):
+        with pytest.raises(NonPositiveFilterIntegralError, match='positive'):
+            _ = ac.Filter([500.], [0.])
+
+    def test_empty_filter_warns_and_is_rejected(self):
+        with (
+            pytest.warns(SpectralAxisWarning, match='No wavelength data'),
+            pytest.raises(NonPositiveFilterIntegralError, match='positive'),
+        ):
+            _ = ac.Filter([], [])
+
+    def test_duplicate_single_point_filter_is_normalized(self):
+        with pytest.warns(SpectralAxisWarning):
+            profile = ac.Filter([400., 400.], [1., 2.])
+        np.testing.assert_array_equal(profile.wavelength_nm, [395, 400, 405])
+        np.testing.assert_allclose(profile.spectral_dist, [0., 0.2, 0.])
+        np.testing.assert_allclose(profile.integrate(), 1.)
 
     def test_zero_column_in_filter_set_is_rejected(self):
         profiles = np.array([

@@ -1,4 +1,5 @@
 import warnings
+from math import sqrt
 from typing import cast
 
 import numpy as np
@@ -6,9 +7,12 @@ import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
+from astrocolor.core import nm_red_limit
 from astrocolor.errors import (
     LowOverlapWarning,
+    NegativeStandardDeviationError,
     NonFiniteValuesWarning,
+    SpectralAxisDimensionError,
     SpectralAxisWarning,
 )
 from astrocolor.interpolation import interpolate
@@ -52,6 +56,59 @@ class TestMonochromaticSpectrum:
         np.testing.assert_allclose(spectrum.integrate(), np.pi, rtol=1e-10)
         np.testing.assert_allclose(cube.integrate(), [[np.pi]], rtol=1e-10)
 
+    def test_standard_deviation_matches_the_line_integral(self):
+        spectrum = ac.Spectrum.monochromatic(555., intensity=2., standard_deviation=5.)
+        np.testing.assert_allclose(spectrum.spectral_dist, [0., 0.4, 0.], rtol=1e-10)
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(spectrum.standard_deviation, [0., 1., 0.], rtol=1e-10)
+        np.testing.assert_allclose(
+            np.sum(spectrum.standard_deviation) * spectrum.nm_step, 5., rtol=1e-10
+        )
+
+    def test_fractional_standard_deviation_matches_the_line_integral(self):
+        spectrum = ac.Spectrum.monochromatic(555.5, intensity=2., standard_deviation=5.)
+        np.testing.assert_allclose(
+            spectrum.spectral_dist, [0., 0.36, 0.04, 0.], rtol=1e-10
+        )
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectrum.standard_deviation, [0., 0.9, 0.1, 0.], rtol=1e-10
+        )
+        np.testing.assert_allclose(
+            np.sum(spectrum.standard_deviation) * spectrum.nm_step, 5., rtol=1e-10
+        )
+
+    def test_standard_deviation_supports_spatial_axes(self):
+        intensity = np.array([2., 4.])
+        standard_deviation = np.array([5., 10.])
+        spectral_set = ac.SpectralSet.monochromatic(555., intensity, standard_deviation)
+        np.testing.assert_allclose(
+            spectral_set.spectral_dist,
+            [[0., 0.], [0.4, 0.8], [0., 0.]],
+            rtol=1e-10,
+        )
+        assert spectral_set.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectral_set.standard_deviation,
+            [[0., 0.], [1., 2.], [0., 0.]],
+            rtol=1e-10,
+        )
+
+    def test_zero_standard_deviation_is_preserved(self):
+        spectrum = ac.Spectrum.monochromatic(555., standard_deviation=0.)
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_array_equal(spectrum.standard_deviation, [0., 0., 0.])
+
+    def test_negative_standard_deviation_is_rejected(self):
+        with pytest.raises(NegativeStandardDeviationError):
+            _ = ac.Spectrum.monochromatic(555., standard_deviation=-1.)
+
+    def test_non_finite_standard_deviation_is_replaced(self):
+        with pytest.warns(NonFiniteValuesWarning):
+            spectrum = ac.Spectrum.monochromatic(555., standard_deviation=np.nan)
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_array_equal(spectrum.standard_deviation, [0., 0., 0.])
+
     def test_emission_spectrum_1_line(self):
         nm = [555.5]
         sd = [1.]
@@ -79,6 +136,286 @@ class TestMonochromaticSpectrum:
         assert cube.wavelength_nm[0] == 495
         assert cube.wavelength_nm[-1] == 610
         np.testing.assert_allclose(cube.integrate(), np.ones((1, 1)), rtol=1e-10)
+
+
+class TestNarrowSpectrum:
+
+    def test_one_dimensional_narrow_spectrum_uses_all_intervals(self):
+        spectrum = ac.Spectrum([400., 400.3, 401.], [1., 2., 3.])
+        np.testing.assert_allclose(spectrum.integrate(), 2.2)
+
+    def test_spectral_set_uses_a_common_center(self):
+        nm = np.array([400., 400.3, 401.])
+        values = np.array([[1., 10.], [2., 20.], [3., 30.]])
+        spectral_set = ac.SpectralSet(nm, values)
+        expected: npt.NDArray[np.floating] = np.array([2.2, 22.])
+        profile = spectral_set.spectral_dist
+        assert profile.shape == (4, 2)
+        np.testing.assert_allclose(spectral_set.integrate(), expected)
+        normalized = profile / expected[np.newaxis, :]
+        np.testing.assert_allclose(
+            normalized,
+            np.broadcast_to(normalized[:, :1], normalized.shape),
+        )
+
+    def test_spectral_set_broadcasts_over_the_spatial_axes(self):
+        values = np.ones((3, 4))
+        spectral_set = ac.SpectralSet([400., 400.3, 401.], values)
+        np.testing.assert_allclose(spectral_set.integrate(), np.ones(4))
+
+    def test_spectral_cube_uses_a_common_center(self):
+        nm = np.array([400., 400.3, 401.])
+        values = np.arange(12., dtype=np.float64).reshape(3, 2, 2)
+        cube = ac.SpectralCube(nm, values)
+        expected = np.tensordot(np.array([0.15, 0.5, 0.35]), values, axes=(0, 0))
+        assert cube.spectral_dist.shape == (4, 2, 2)
+        np.testing.assert_allclose(cube.integrate(), expected)
+        normalized = cube.spectral_dist / expected[np.newaxis, :, :]
+        np.testing.assert_allclose(
+            normalized,
+            np.broadcast_to(normalized[:, :1, :1], normalized.shape),
+        )
+
+    def test_zero_brightness_falls_back_to_midpoint(self):
+        spectrum = ac.Spectrum([400., 401.], [0., 0.], [0.1, 0.1])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [395, 400, 405, 410])
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectrum.standard_deviation,
+            np.array([0., 0.18, 0.02, 0.]) * sqrt(0.005),
+        )
+        np.testing.assert_array_equal(spectrum.spectral_dist, [0., 0., 0., 0.])
+        assert spectrum.integrate() == 0.
+
+    def test_signed_brightness_does_not_move_the_center_outside(self):
+        spectrum = ac.Spectrum([400., 401.], [1., -2.])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [395, 400, 405, 410])
+        np.testing.assert_allclose(
+            spectrum.spectral_dist,
+            [0., -0.08666666666666667, -0.013333333333333334, 0.],
+        )
+        np.testing.assert_allclose(spectrum.integrate(), -0.5)
+
+    def test_single_on_grid_point_keeps_the_input_sample(self):
+        spectrum = ac.Spectrum([500.], [2.])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [500])
+        np.testing.assert_allclose(spectrum.spectral_dist, [2.])
+        np.testing.assert_allclose(spectrum.integrate(), 10.)
+
+    def test_single_off_grid_point_uses_rectangle_integral(self):
+        spectrum = ac.Spectrum([500.1], [2.])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [495, 500, 505, 510])
+        np.testing.assert_allclose(spectrum.spectral_dist, [0., 1.96, 0.04, 0.])
+        np.testing.assert_allclose(spectrum.integrate(), 10.)
+
+    def test_single_off_grid_point_keeps_spatial_integrals(self):
+        spectral_set = ac.SpectralSet([500.1], np.array([[2., 4.]]))
+        np.testing.assert_allclose(spectral_set.integrate(), [10., 20.])
+        cube = ac.SpectralCube([500.1], np.array([[[2., 4.], [6., 8.]]]))
+        np.testing.assert_allclose(cube.integrate(), [[10., 20.], [30., 40.]])
+
+    def test_single_off_grid_point_propagates_uncertainty(self):
+        spectrum = ac.Spectrum([500.1], [2.], [0.5])
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectrum.standard_deviation, [0., 0.49, 0.01, 0.], rtol=1e-12
+        )
+        assert spectrum.uncertainty is not None
+        assert spectrum.uncertainty.is_covariance
+        covariance = spectrum.uncertainty.covariance_matrix
+        assert covariance.shape == (4, 4)
+        assert covariance[1, 2] != 0.
+
+
+class TestDuplicateWavelengths:
+
+    @pytest.mark.parametrize(('nm', 'values', 'expected'), [
+        (
+            [400., 400., 405., 410., 415., 420.],
+            [1., 2., 3., 4., 5., 6.],
+            [1.5, 3., 4., 5., 6.],
+        ),
+        (
+            [400., 405., 410., 415., 420., 420.],
+            [1., 2., 3., 4., 5., 6.],
+            [1., 2., 3., 4., 5.5],
+        ),
+        (
+            [400., 405., 410., 410., 415., 420.],
+            [1., 2., 3., 4., 5., 6.],
+            [1., 2., 3.5, 5., 6.],
+        ),
+    ])
+    def test_duplicate_groups_are_averaged(
+        self,
+        nm: list[float],
+        values: list[float],
+        expected: list[float],
+    ) -> None:
+        with pytest.warns(SpectralAxisWarning):
+            spectrum = ac.Spectrum(nm, values)
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [400, 405, 410, 415, 420])
+        np.testing.assert_allclose(spectrum.spectral_dist, expected)
+        assert np.all(np.isfinite(spectrum.spectral_dist))
+
+    def test_all_duplicates_collapse_to_one_sample(self):
+        with pytest.warns(SpectralAxisWarning):
+            spectrum = ac.Spectrum([500., 500., 500.], [1., 2., 3.])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [500])
+        np.testing.assert_allclose(spectrum.spectral_dist, [2.])
+        np.testing.assert_allclose(spectrum.integrate(), 10.)
+
+    def test_compact_uncertainty_is_averaged(self):
+        with pytest.warns(SpectralAxisWarning):
+            spectrum = ac.Spectrum(
+                [400., 400., 405., 410.],
+                [1., 2., 3., 4.],
+                [0.1, 0.3, 0.2, 0.2],
+            )
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectrum.standard_deviation,
+            [sqrt(0.025), 0.2, 0.2],
+        )
+        assert spectrum.uncertainty is not None
+        assert not spectrum.uncertainty.is_covariance
+
+    def test_full_covariance_is_merged_with_the_same_operator(self):
+        covariance = np.array([
+            [1., 0.2, 0.1, 0.3],
+            [0.2, 4., 0.5, 0.6],
+            [0.1, 0.5, 9., 0.7],
+            [0.3, 0.6, 0.7, 16.],
+        ])
+        merge = np.array([
+            [0.5, 0.5, 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ])
+        with pytest.warns(SpectralAxisWarning):
+            spectrum = ac.Spectrum([400., 400., 405., 410.], [1., 2., 3., 4.], covariance)
+        covariance_matrix = spectrum.covariance_matrix
+        assert covariance_matrix is not None
+        np.testing.assert_allclose(covariance_matrix, merge @ covariance @ merge.T)
+
+    def test_spatial_compact_uncertainty_is_averaged(self):
+        with pytest.warns(SpectralAxisWarning):
+            spectral_set = ac.SpectralSet(
+                [400., 400., 405., 410.],
+                np.array([[1., 2.], [2., 4.], [3., 6.], [4., 8.]]),
+                np.full((4, 2), 0.1),
+            )
+        assert spectral_set.standard_deviation is not None
+        np.testing.assert_allclose(
+            spectral_set.standard_deviation,
+            [[sqrt(0.005), sqrt(0.005)], [0.1, 0.1], [0.1, 0.1]],
+        )
+
+    def test_spatial_shared_covariance_stays_shared(self):
+        covariance = np.array([
+            [1., 0.2, 0.1, 0.3],
+            [0.2, 4., 0.5, 0.6],
+            [0.1, 0.5, 9., 0.7],
+            [0.3, 0.6, 0.7, 16.],
+        ])
+        with pytest.warns(SpectralAxisWarning):
+            spectral_set = ac.SpectralSet(
+                [400., 400., 405., 410.],
+                np.ones((4, 2)),
+                covariance,
+            )
+        assert spectral_set.uncertainty is not None
+        covariance_input = spectral_set.uncertainty.covariance_input()
+        assert covariance_input.shape == (3, 3)
+        merge = np.array([
+            [0.5, 0.5, 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ])
+        np.testing.assert_allclose(covariance_input, merge @ covariance @ merge.T)
+
+
+class TestEmptySpectralAxis:
+
+    def test_empty_spectrum_returns_stub(self):
+        with pytest.warns(SpectralAxisWarning, match='No wavelength data'):
+            spectrum = ac.Spectrum([], [])
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectrum.spectral_dist, [0.])
+        assert spectrum.uncertainty is None
+
+    def test_empty_spectral_set_preserves_spatial_shape(self):
+        with pytest.warns(SpectralAxisWarning, match='No wavelength data'):
+            spectral_set = ac.SpectralSet([], np.zeros((0, 3)))
+        assert spectral_set.spectral_dist.shape == (1, 3)
+        np.testing.assert_array_equal(spectral_set.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectral_set.spectral_dist, np.zeros((1, 3)))
+
+    def test_empty_spectral_cube_preserves_spatial_shape(self):
+        with pytest.warns(SpectralAxisWarning, match='No wavelength data'):
+            cube = ac.SpectralCube([], np.zeros((0, 2, 2)))
+        assert cube.spectral_dist.shape == (1, 2, 2)
+        np.testing.assert_array_equal(cube.wavelength_nm, [555])
+        np.testing.assert_array_equal(cube.spectral_dist, np.zeros((1, 2, 2)))
+
+    def test_all_non_finite_wavelengths_preserve_spatial_shape(self):
+        with pytest.warns(NonFiniteValuesWarning, match='wavelength'):
+            spectral_set = ac.SpectralSet([np.nan, np.nan], np.ones((2, 3)))
+        assert spectral_set.spectral_dist.shape == (1, 3)
+        np.testing.assert_array_equal(spectral_set.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectral_set.spectral_dist, np.zeros((1, 3)))
+
+    def test_all_red_clipped_wavelengths_return_stub(self):
+        with pytest.warns(SpectralAxisWarning, match='red limit'):
+            spectrum = ac.Spectrum(
+                [nm_red_limit + 1, nm_red_limit + 5],
+                [1., 2.],
+            )
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectrum.spectral_dist, [0.])
+
+    def test_partial_red_clip_keeps_only_valid_wavelengths(self):
+        with pytest.warns(SpectralAxisWarning, match='red limit'):
+            spectrum = ac.Spectrum(
+                [nm_red_limit - 4, nm_red_limit + 1],
+                [1., 2.],
+                [0.1, 0.2],
+            )
+        assert np.max(spectrum.wavelength_nm) <= nm_red_limit
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [nm_red_limit - 4])
+        np.testing.assert_array_equal(spectrum.spectral_dist, [1.])
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(spectrum.standard_deviation, [0.1])
+        np.testing.assert_allclose(spectrum.integrate(), 5.)
+
+    def test_red_limit_is_enforced_after_resampling(self):
+        with pytest.warns(SpectralAxisWarning, match='red limit'):
+            spectrum = ac.Spectrum([nm_red_limit], [1.])
+        assert np.max(spectrum.wavelength_nm) <= nm_red_limit
+        assert np.all(np.isfinite(spectrum.spectral_dist))
+
+
+class TestSpectralAxisValidation:
+
+    def test_wavelength_axis_must_be_one_dimensional(self):
+        with pytest.raises(SpectralAxisDimensionError, match='one-dimensional'):
+            _ = ac.Spectrum(
+                [[500.], [505.], [510.], [515.]],
+                np.ones(4),
+            )
+
+
+class TestTrustedWavelengthRequests:
+
+    def test_scalar_request_is_accepted(self):
+        spectrum = ac.Spectrum([500., 505., 510.], [1., 2., 3.])
+        result = spectrum.determine_at_trusted_wavelengths(np.array(505.))
+        np.testing.assert_array_equal(result.wavelength_nm, [500, 505, 510])
+
+    def test_empty_request_is_rejected(self):
+        spectrum = ac.Spectrum([500., 505., 510.], [1., 2., 3.])
+        with pytest.raises(ValueError, match='at least one'):
+            _ = spectrum.determine_at_trusted_wavelengths(np.array([]))
 
 
 class TestSpectrum:
@@ -431,6 +768,55 @@ class TestZeroEdged:
         assert result.spectral_size == nm.size + 2
         assert result.is_zero_edged()
         np.testing.assert_array_equal(cube.spectral_dist, values)
+
+    def test_single_point_spectrum_gets_two_zero_edges(self):
+        spectrum = ac.Spectrum([500.], [1.])
+
+        result = spectrum.zero_edged()
+
+        np.testing.assert_array_equal(result.wavelength_nm, [495, 500, 505])
+        np.testing.assert_allclose(result.spectral_dist, [0., 1., 0.])
+        assert result.is_zero_edged()
+        assert spectrum.spectral_size == 1
+
+    def test_single_point_spectral_set_gets_two_zero_edges(self):
+        values = np.array([[1., 2.]])
+        spectral_set = ac.SpectralSet([500.], values)
+
+        result = spectral_set.zero_edged()
+
+        np.testing.assert_array_equal(result.wavelength_nm, [495, 500, 505])
+        np.testing.assert_array_equal(
+            result.spectral_dist,
+            np.array([[0., 0.], [1., 2.], [0., 0.]]),
+        )
+        assert result.is_zero_edged()
+        np.testing.assert_array_equal(spectral_set.spectral_dist, values)
+
+    def test_single_point_spectral_cube_gets_two_zero_edges(self):
+        values = np.array([[[1., 2.], [3., 4.]]])
+        cube = ac.SpectralCube([500.], values)
+
+        result = cube.zero_edged()
+
+        assert result.spectral_dist.shape == (3, 2, 2)
+        middle = cast(npt.NDArray[np.floating], result.spectral_dist[1])
+        expected_middle = cast(npt.NDArray[np.floating], values[0])
+        np.testing.assert_array_equal(middle, expected_middle)
+        assert result.is_zero_edged()
+        np.testing.assert_array_equal(cube.spectral_dist, values)
+
+    def test_single_point_zero_edged_preserves_uncertainty(self):
+        spectrum = ac.Spectrum([500.], [1.], [0.1])
+
+        result = spectrum.zero_edged()
+
+        assert result.standard_deviation is not None
+        np.testing.assert_allclose(result.standard_deviation, [0., 0.1, 0.])
+        covariance = result.covariance_matrix
+        assert covariance is not None
+        assert covariance.shape == (3, 3)
+        assert result.is_zero_edged()
 
 
 class TestHashing:
