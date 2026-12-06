@@ -140,11 +140,6 @@ _WARNING_CALLS: tuple[tuple[str, Callable[[], None], type[Warning]], ...] = (
         SpectralAxisWarning,
     ),
     (
-        'red_limit_wavelengths_warning',
-        partial(errors.red_limit_wavelengths_warning, 2, 3037000499, 'demo'),
-        SpectralAxisWarning,
-    ),
-    (
         'empty_spectral_intersection_warning',
         partial(errors.empty_spectral_intersection_warning, 400, 700, 800, 900, 'demo'),
         SpectralAxisWarning,

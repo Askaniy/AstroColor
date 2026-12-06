@@ -27,8 +27,7 @@ c_kms = 299792.458
 
 def get_extremal_grid_endpoints(
     requested_grid: npt.ArrayLike,
-    lower_limit: float | None = 0,
-    upper_limit: float | None = np.inf
+    lower_limit: float | None = 0
 ) -> tuple[int | float, int | float]:
     """
     Grid generation pipeline.
@@ -37,10 +36,9 @@ def get_extremal_grid_endpoints(
     Args:
     - requested_grid: Array-like object.
     - lower_limit: Minimum clipping threshold.
-    - upper_limit: Maximum clipping threshold.
 
     Returns:
-    - Tuple of (v_min, v_max) clamped to [0, upper_limit].
+    - Tuple of (v_min, v_max) with v_min clamped to lower_limit.
     """
     grid = np.asarray(requested_grid, dtype=np.float64)
     if grid.size == 0:
@@ -51,8 +49,6 @@ def get_extremal_grid_endpoints(
     v_max = float(np.max(grid))
     if lower_limit is not None:
         v_min = max(v_min, lower_limit)
-    if upper_limit is not None:
-        v_max = min(v_max, upper_limit)
     if v_min > v_max:
         raise ValueError(
             f'The requested range is empty after applying the limits [{v_min}, {v_max}]'

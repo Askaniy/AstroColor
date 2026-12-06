@@ -141,7 +141,8 @@ class PhotospectralObject(SpectralAxisObject):
         """
         if len(self.filter_set) > 1:
             profiles = self.filter_set.normalized()
-            scale_factors = (profiles / profiles.wavelength_nm**2).integrate()
+            # Convert before squaring: an int64 wavelength square overflows for large values.
+            scale_factors = (profiles / profiles.wavelength_nm.astype(np.float64)**2).integrate()
             scale_factors = cast(npt.NDArray[np.floating], scale_factors) # not a float: len(filter_set) > 1
             scale_factors = cast(npt.NDArray[np.floating], scale_factors / scale_factors.mean())
             return self * scale_factors

@@ -7,7 +7,6 @@ import numpy.typing as npt
 import pytest
 
 import astrocolor as ac
-from astrocolor.core import nm_red_limit
 from astrocolor.errors import (
     LowOverlapWarning,
     NegativeStandardDeviationError,
@@ -393,34 +392,39 @@ class TestEmptySpectralAxis:
         np.testing.assert_array_equal(spectral_set.wavelength_nm, [555])
         np.testing.assert_array_equal(spectral_set.spectral_dist, np.zeros((1, 3)))
 
-    def test_all_red_clipped_wavelengths_return_stub(self):
-        with pytest.warns(SpectralAxisWarning, match='red limit'):
-            spectrum = ac.Spectrum(
-                [nm_red_limit + 1, nm_red_limit + 5],
-                [1., 2.],
-            )
-        np.testing.assert_array_equal(spectrum.wavelength_nm, [555])
-        np.testing.assert_array_equal(spectrum.spectral_dist, [0.])
 
-    def test_partial_red_clip_keeps_only_valid_wavelengths(self):
-        with pytest.warns(SpectralAxisWarning, match='red limit'):
-            spectrum = ac.Spectrum(
-                [nm_red_limit - 4, nm_red_limit + 1],
-                [1., 2.],
-                [0.1, 0.2],
-            )
-        assert np.max(spectrum.wavelength_nm) <= nm_red_limit
-        np.testing.assert_array_equal(spectrum.wavelength_nm, [nm_red_limit - 4])
-        np.testing.assert_array_equal(spectrum.spectral_dist, [1.])
-        assert spectrum.standard_deviation is not None
-        np.testing.assert_allclose(spectrum.standard_deviation, [0.1])
+class TestLargeWavelengths:
+    """ The spectral axis is not capped; large wavelengths keep their flux. """
+
+    def test_large_wavelength_is_preserved_after_resampling(self):
+        spectrum = ac.Spectrum([4e9 + 1], [1.])
+        np.testing.assert_array_equal(
+            spectrum.wavelength_nm, [4e9 - 5, 4e9, 4e9 + 5, 4e9 + 10]
+        )
+        np.testing.assert_allclose(
+            spectrum.spectral_dist, [0., 0.8, 0.2, 0.], rtol=1e-6
+        )
         np.testing.assert_allclose(spectrum.integrate(), 5.)
 
-    def test_red_limit_is_enforced_after_resampling(self):
-        with pytest.warns(SpectralAxisWarning, match='red limit'):
-            spectrum = ac.Spectrum([nm_red_limit], [1.])
-        assert np.max(spectrum.wavelength_nm) <= nm_red_limit
+    def test_monochromatic_large_wavelength_conserves_intensity(self):
+        spectrum = ac.Spectrum.monochromatic(4e9, 1.)
+        np.testing.assert_allclose(spectrum.integrate(), 1.)
         assert np.all(np.isfinite(spectrum.spectral_dist))
+
+    def test_filter_large_wavelength_is_zero_edged(self):
+        filter_obj = ac.Filter([4e9], [1.])
+        assert filter_obj.is_zero_edged()
+        np.testing.assert_allclose(filter_obj.integrate(), 1.)
+
+    def test_large_wavelength_conversion_stays_finite(self):
+        nm = np.array([4e9, 4e9 + 5, 4e9 + 10])
+        sd = np.array([1., 2., 1.])
+        spectrum = ac.Spectrum(nm, sd)
+        converted = spectrum.convert_from_energy_spectral_density_per_frequency()
+        # Convert before squaring: an int64 wavelength square overflows for large values.
+        weighted = sd * nm.astype(np.float64)**2
+        expected = weighted / (weighted.sum() * spectrum.nm_step)
+        np.testing.assert_allclose(converted.spectral_dist, expected)
 
 
 class TestSpectralAxisValidation:

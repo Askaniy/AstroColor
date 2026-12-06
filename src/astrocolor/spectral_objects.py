@@ -27,7 +27,6 @@ from .core import (
     SpectralAxisObject,
     UncertaintyHandler,
     ValueHandler,
-    nm_red_limit,
     nm_step,
     spectral_dist_dtype,
     wavelength_nm_dtype,
@@ -47,7 +46,6 @@ from .errors import (
     empty_spectral_intersection_warning,
     erasing_correlations_warning,
     non_finite_values_warning,
-    red_limit_wavelengths_warning,
     uncertainty_loss_warning,
     unsorted_wavelengths_warning,
     zero_brightness_warning,
@@ -356,10 +354,6 @@ class SpectralObject(SpectralAxisObject):
             nm_uniform, sd, uncertainty_obj = self._resample_spectrum(
                 nm, sd, uncertainty_obj, diff, nm_0, nm_1
             )
-        clipped = self._clip_red_limit(nm_uniform, sd, uncertainty_obj, name)
-        if clipped is None:
-            return
-        nm_uniform, sd, uncertainty_obj = clipped
         self.wavelength_nm = nm_uniform
         self.spectral_dist = sd
         self.uncertainty = uncertainty_obj
@@ -385,7 +379,7 @@ class SpectralObject(SpectralAxisObject):
         """
         Validates the input and normalizes its spectral axis.
 
-        Returns the finite, sorted, duplicate-free axis inside the red limit,
+        Returns the finite, sorted, duplicate-free axis,
         the matching values and uncertainty, and the current axis differences.
         A data problem that leaves no points replaces this object with a stub
         and returns `None`.
@@ -442,22 +436,6 @@ class SpectralObject(SpectralAxisObject):
             sd = sd[order]
             if uncertainty_obj is not None:
                 uncertainty_obj = uncertainty_obj.select(order)
-            diff = np.diff(nm)
-            diff_min = cast(float, diff.min()) if diff.size else 0.
-        # Red-limit check: wavelengths above it would overflow the squared
-        # wavelength conversion, so they are removed before resampling.
-        if nm[-1] > nm_red_limit:
-            mask = nm <= nm_red_limit
-            red_limit_wavelengths_warning(
-                int(nm.size - np.count_nonzero(mask)), nm_red_limit, name
-            )
-            nm = nm[mask]
-            sd = sd[mask]
-            if nm.size == 0:
-                self._set_stub(sd.shape[1:], name)
-                return None
-            if uncertainty_obj is not None:
-                uncertainty_obj = uncertainty_obj.select(mask)
             diff = np.diff(nm)
             diff_min = cast(float, diff.min()) if diff.size else 0.
         # Exact duplicates create zero-width intervals, so average them before
@@ -720,41 +698,6 @@ class SpectralObject(SpectralAxisObject):
             uncertainty = uncertainty.propagate(kernel_matrix)
         return nm_uniform, sd, uncertainty
 
-    def _clip_red_limit(
-        self,
-        nm_uniform: npt.NDArray[np.integer],
-        sd: npt.NDArray[np.floating],
-        uncertainty: Uncertainty | None,
-        name: object,
-    ) -> tuple[
-        npt.NDArray[np.integer],
-        npt.NDArray[np.floating],
-        Uncertainty | None,
-    ] | None:
-        """
-        Enforces the red limit on the final output grid.
-
-        A kernel or an expanded uniform grid can cross the limit even when
-        every input wavelength was inside it. Returns `None` after replacing
-        the object with a stub when no point remains.
-        """
-        nm_uniform_array = np.asarray(nm_uniform)
-        if nm_uniform_array.size and nm_uniform_array[-1] > nm_red_limit:
-            mask = nm_uniform_array <= nm_red_limit
-            red_limit_wavelengths_warning(
-                int(nm_uniform_array.size - np.count_nonzero(mask)),
-                nm_red_limit,
-                name,
-            )
-            nm_uniform = nm_uniform_array[mask]
-            sd = sd[mask]
-            if uncertainty is not None:
-                uncertainty = uncertainty.select(mask)
-            if nm_uniform.size == 0:
-                self._set_stub(sd.shape[1:], name)
-                return None
-        return nm_uniform, sd, uncertainty
-
     @override
     @classmethod
     def stub(cls, name: object = None) -> Self:
@@ -897,7 +840,8 @@ class SpectralObject(SpectralAxisObject):
         Returns a new SpectralObject converted from energy spectral density per frequency
         to energy spectral density per wavelength, using the fact that f_λ = f_ν c / λ².
         """
-        scale_factors = 1 / self.wavelength_nm**2
+        # Convert before squaring: an int64 wavelength square overflows for large values.
+        scale_factors = 1 / self.wavelength_nm.astype(np.float64)**2
         return (self / scale_factors).normalized()
 
     def mean_spectrum(self) -> 'Spectrum':

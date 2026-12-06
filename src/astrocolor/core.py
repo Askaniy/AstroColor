@@ -54,11 +54,6 @@ wavelength_nm_dtype: Final[npt.DTypeLike] = np.int64
 spectral_dist_dtype: Final[npt.DTypeLike] = np.float64
 uncertainty_dtype: Final[npt.DTypeLike] = np.float64
 
-# Maximum wavelength, the clipping level
-# It is important that there be no overflow when raising a number to the second power
-# See convert_from_energy_spectral_density_per_frequency()
-nm_red_limit: Final[int] = int(cast(float, np.sqrt(np.iinfo(wavelength_nm_dtype).max))) # 3037000499 nm ~ 3 meters
-
 
 class UniformSpectralGrid:
     """
@@ -66,7 +61,6 @@ class UniformSpectralGrid:
     """
 
     nm_step: Final[int] = nm_step
-    nm_red_limit: Final[int] = nm_red_limit
 
     def get_extremal_grid_endpoints(
         self,
@@ -80,9 +74,9 @@ class UniformSpectralGrid:
         - requested_wavelengths: Array-like object containing wavelength values.
 
         Returns:
-        - Tuple of (nm_min, nm_max) clamped to [0, nm_red_limit].
+        - Tuple of (nm_min, nm_max) with negative values clamped to zero.
         """
-        return get_extremal_grid_endpoints(requested_wavelengths, upper_limit=nm_red_limit)
+        return get_extremal_grid_endpoints(requested_wavelengths)
 
     def _grid_endpoints_preprocessing(
         self,

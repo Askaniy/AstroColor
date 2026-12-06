@@ -265,12 +265,6 @@ def empty_spectral_axis_warning(name: object = None) -> None:
     msg = f'No wavelength data{_name_suffix(name)}. The spectral axis is empty.'
     _warn(msg, SpectralAxisWarning)
 
-def red_limit_wavelengths_warning(count: int, limit: int, name: object = None) -> None:
-    noun = 'point' if count == 1 else 'points'
-    verb = 'was' if count == 1 else 'were'
-    msg = f'{count} wavelength {noun} above the red limit ({limit} nm) {verb} removed'
-    _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
-
 def empty_spectral_intersection_warning(
     nm0: int,
     nm1: int,

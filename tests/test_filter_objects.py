@@ -331,6 +331,26 @@ def test_photospectral_conversion_uses_filter_profiles(ubv_filterset: ac.FilterS
     np.testing.assert_allclose(frequency.spectral_dist, values * frequency_scales)
 
 
+def test_photospectral_conversion_is_finite_at_large_wavelengths():
+    """ Squared wavelengths are computed in float64, so large values do not overflow. """
+    nm = np.arange(4_000_000_000, 4_000_000_110, 5, dtype=np.int64)
+    profiles = np.zeros((nm.size, 2))
+    profiles[1:4, 0] = [0., 1., 0.]
+    profiles[17:20, 1] = [0., 1., 0.]
+    filter_set = ac.FilterSet(nm, profiles)
+    photospectrum = ac.Photospectrum(filter_set, np.array([1., 2.]))
+
+    # Convert before squaring: an int64 wavelength square overflows for large values.
+    wavelengths = filter_set.wavelength_nm.astype(np.float64)
+    scales = np.sum(
+        filter_set.spectral_dist / wavelengths[:, np.newaxis]**2,
+        axis=0,
+    ) * filter_set.nm_step
+    scales = scales / scales.mean()
+    converted = photospectrum.convert_from_energy_spectral_density_per_frequency()
+    np.testing.assert_allclose(converted.spectral_dist, np.array([1., 2.]) * scales)
+
+
 def test_photospectral_conversion_on_square_spatial(ubv_filterset: ac.FilterSet):
     """ Per-filter scales must not flip to pixels when spatial size equals the filter count. """
     photospectral_set = ac.PhotospectralSet(ubv_filterset, np.ones((3, 3)))
