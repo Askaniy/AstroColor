@@ -292,6 +292,54 @@ class TestDuplicateWavelengths:
         np.testing.assert_allclose(spectrum.spectral_dist, [2.])
         np.testing.assert_allclose(spectrum.integrate(), 10.)
 
+    def test_emission_duplicates_are_lines_and_their_intensities_are_summed(self):
+        with pytest.warns(SpectralAxisWarning, match='summed'):
+            duplicate = ac.Spectrum([500., 500.], [1., 2.], is_emission_spectrum=True)
+        reference = ac.Spectrum([500.], [3.], is_emission_spectrum=True)
+
+        np.testing.assert_array_equal(duplicate.wavelength_nm, reference.wavelength_nm)
+        np.testing.assert_allclose(duplicate.spectral_dist, reference.spectral_dist)
+        np.testing.assert_allclose(duplicate.integrate(), 3., rtol=1e-12)
+
+    def test_emission_duplicates_sum_variances_and_covariance(self):
+        with pytest.warns(SpectralAxisWarning, match='summed'):
+            compact = ac.Spectrum(
+                [500., 500.], [1., 2.], [0.1, 0.3], is_emission_spectrum=True
+            )
+        compact_reference = ac.Spectrum(
+            [500.], [3.], [sqrt(0.1**2 + 0.3**2)], is_emission_spectrum=True
+        )
+        compact_std = compact.standard_deviation
+        reference_std = compact_reference.standard_deviation
+        assert compact_std is not None
+        assert reference_std is not None
+        np.testing.assert_allclose(compact_std, reference_std)
+
+        covariance = np.array([
+            [0.04, 0.01, 0.02],
+            [0.01, 0.09, 0.03],
+            [0.02, 0.03, 0.16],
+        ])
+        merge = np.array([
+            [1., 1., 0.],
+            [0., 0., 1.],
+        ])
+        with pytest.warns(SpectralAxisWarning, match='summed'):
+            duplicate = ac.Spectrum(
+                [500., 500., 600.], [1., 2., 3.], covariance,
+                is_emission_spectrum=True,
+            )
+        reference = ac.Spectrum(
+            [500., 600.], [3., 3.], merge @ covariance @ merge.T,
+            is_emission_spectrum=True,
+        )
+
+        duplicate_covariance = duplicate.covariance_matrix
+        reference_covariance = reference.covariance_matrix
+        assert duplicate_covariance is not None
+        assert reference_covariance is not None
+        np.testing.assert_allclose(duplicate_covariance, reference_covariance)
+
     def test_compact_uncertainty_is_averaged(self):
         with pytest.warns(SpectralAxisWarning):
             spectrum = ac.Spectrum(
@@ -770,7 +818,7 @@ class TestSpectralAxisWarnings:
         np.testing.assert_allclose(spectrum.spectral_dist, [1., 2., 3.])
 
     def test_duplicate_wavelengths_warn(self):
-        with pytest.warns(SpectralAxisWarning, match='Duplicate wavelengths'):
+        with pytest.warns(SpectralAxisWarning, match='Duplicate wavelengths.*averaged'):
             _ = ac.Spectrum([500, 500, 505], [1., 2., 3.], name='duplicate')
 
     def test_sorted_spectrum_does_not_warn(self):

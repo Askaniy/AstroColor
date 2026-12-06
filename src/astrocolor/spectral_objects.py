@@ -7,7 +7,7 @@ spectrum, a line of spectra and a spectral cube.
 """
 
 from copy import copy, deepcopy
-from typing import Self, cast, override
+from typing import Literal, Self, cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -156,18 +156,25 @@ def _merge_duplicate_wavelengths(
     wavelength_nm: npt.NDArray[np.integer | np.floating],
     spectral_dist: npt.NDArray[np.floating],
     uncertainty: Uncertainty | None,
+    combine: Literal['mean', 'sum'] = 'mean',
 ) -> tuple[
     npt.NDArray[np.integer | np.floating],
     npt.NDArray[np.floating],
     Uncertainty | None,
 ]:
     """
-    Merges exact duplicate wavelengths by averaging their values before resampling.
+    Merges exact duplicate wavelengths before resampling.
 
-    Duplicate samples are indistinguishable on the spectral axis. Merging leaves
-    a strictly increasing axis, so the resampling stage never receives a
-    zero-width interval. The same linear operator is applied to the values and
-    the uncertainty, so correlations survive.
+    `combine='mean'` averages duplicate samples, which is right for a
+    continuous spectrum: its values are samples of one density at the same
+    wavelength.
+    `combine='sum'` adds them, which is right for an emission spectrum:
+    its values are integrals of separate lines that happen to share a wavelength.
+
+    Merging leaves a strictly increasing axis, so the resampling stage never
+    receives a zero-width interval. The same linear operator is applied to the
+    values and the uncertainty, so correlations survive and, with
+    `combine='sum'`, independent variances add.
     """
     size = wavelength_nm.size
     changes = cast(npt.NDArray[np.bool_], np.diff(wavelength_nm) != 0)
@@ -185,11 +192,13 @@ def _merge_duplicate_wavelengths(
         npt.NDArray[np.integer],
         np.repeat(np.arange(starts.size), group_sizes),
     )
+    weights = (
+        np.ones(size, dtype=np.float64)
+        if combine == 'sum'
+        else 1. / np.asarray(group_sizes[group_ids], dtype=np.float64)
+    )
     merge = csr_matrix(
-        (
-            1. / np.asarray(group_sizes[group_ids], dtype=np.float64),
-            (group_ids, np.arange(size, dtype=np.intp)),
-        ),
+        (weights, (group_ids, np.arange(size, dtype=np.intp))),
         shape=(starts.size, size),
     )
     merged_values = cast(
@@ -336,11 +345,14 @@ class SpectralObject(SpectralAxisObject):
         - `spectral_dist` (ArrayLike): array of "brightness" in energy density units (not a photon counter)
         - `uncertainty`: (ArrayLike): optional array of standard deviations or a covariance matrix
         - `name` (object): human-readable identifier
-        - `is_emission_spectrum` (bool): if `True`, creates an emission spectral object from the spectral lines
+        - `is_emission_spectrum` (bool): if `True`, creates an emission spectral object from the spectral lines;
+          duplicate wavelengths there are separate lines, so their intensities are summed
         """
         self.name: object = name
         self.uncertainty: Uncertainty | None = None
-        prepared = self._prepare_input(wavelength_nm, spectral_dist, uncertainty, name)
+        prepared = self._prepare_input(
+            wavelength_nm, spectral_dist, uncertainty, name, is_emission_spectrum
+        )
         if prepared is None:
             return
         nm, sd, uncertainty_obj, diff = prepared
@@ -370,6 +382,7 @@ class SpectralObject(SpectralAxisObject):
         spectral_dist: npt.ArrayLike,
         uncertainty: npt.ArrayLike | Uncertainty | None,
         name: object,
+        is_emission_spectrum: bool = False,
     ) -> tuple[
         npt.NDArray[np.integer | np.floating],
         npt.NDArray[np.floating],
@@ -381,8 +394,9 @@ class SpectralObject(SpectralAxisObject):
 
         Returns the finite, sorted, duplicate-free axis,
         the matching values and uncertainty, and the current axis differences.
-        A data problem that leaves no points replaces this object with a stub
-        and returns `None`.
+        Duplicate wavelengths are averaged for a continuous spectrum and
+        summed for an emission spectrum. A data problem that leaves no points
+        replaces this object with a stub and returns `None`.
         """
         # Spatial axis check
         sd: npt.NDArray[np.floating] = np.array(spectral_dist, dtype=spectral_dist_dtype)
@@ -438,13 +452,16 @@ class SpectralObject(SpectralAxisObject):
                 uncertainty_obj = uncertainty_obj.select(order)
             diff = np.diff(nm)
             diff_min = cast(float, diff.min()) if diff.size else 0.
-        # Exact duplicates create zero-width intervals, so average them before
+        # Exact duplicates create zero-width intervals, so merge them before
         # choosing a resampling path; the dense binning branch must never see
         # an interval of length zero.
         if diff_min == 0 and diff.size:
-            nm, sd, uncertainty_obj = _merge_duplicate_wavelengths(nm, sd, uncertainty_obj)
+            combine: Literal['mean', 'sum'] = 'sum' if is_emission_spectrum else 'mean'
+            nm, sd, uncertainty_obj = _merge_duplicate_wavelengths(
+                nm, sd, uncertainty_obj, combine
+            )
             diff = np.diff(nm)
-            duplicate_wavelengths_warning(name)
+            duplicate_wavelengths_warning(name, is_emission_spectrum)
         return nm, sd, uncertainty_obj, diff
 
     def _resample_spectrum(

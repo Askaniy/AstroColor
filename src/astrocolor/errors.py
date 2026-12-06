@@ -257,8 +257,16 @@ def unsorted_wavelengths_warning(name: object = None) -> None:
     msg = 'Wavelengths are not strictly increasing; the spectral axis was sorted before resampling'
     _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
-def duplicate_wavelengths_warning(name: object = None) -> None:
-    msg = 'Duplicate wavelengths detected; the corresponding samples were merged'
+def duplicate_wavelengths_warning(
+    name: object = None,
+    is_emission_spectrum: bool = False,
+) -> None:
+    action = (
+        'the corresponding line intensities were summed'
+        if is_emission_spectrum
+        else 'the corresponding samples were averaged'
+    )
+    msg = f'Duplicate wavelengths detected; {action}'
     _warn(msg + _name_suffix(name) + '.', SpectralAxisWarning)
 
 def empty_spectral_axis_warning(name: object = None) -> None:
