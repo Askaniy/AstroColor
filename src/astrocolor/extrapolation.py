@@ -156,19 +156,23 @@ def _power_law_tail(
     x_new: npt.NDArray[np.integer | np.floating],
     side: Literal['left', 'right'],
     with_error: bool = True,
-) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
+) -> tuple[
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating] | None,
+    npt.NDArray[np.floating],
+]:
     """
-    Continues a positive edge with a robust log-log power law.
+    Continues a positive edge with a robust log-log line fitted to the edge
+    window.
 
-    Returns the tail values and, when `with_error` is set, the per-point robust
-    slope error. Pixels without a usable positive slope, and non-positive
-    edges, keep the local `interpolate()` behavior (constant or linear
-    fallback).
+    Returns the tail values, the optional per-point robust slope error, and the
+    fitted line evaluated at the data edge. Pixels without a usable positive
+    slope, and non-positive edges, keep the local `interpolate()` behavior
+    (constant or linear fallback) and their raw edge value.
     """
     y_f = np.asarray(y, dtype=np.float64)
     x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
 
-    # Use the first or last sample as the power-law anchor.
     edge_index = -1 if side == 'right' else 0
     edge_x = float(np.asarray(x, dtype=np.float64)[edge_index])  # pyright: ignore[reportAny]
     edge_y = cast(npt.NDArray[np.floating], y_f[edge_index])
@@ -177,19 +181,56 @@ def _power_law_tail(
     # cannot use the power law, so skip the robust slope estimate entirely.
     # This is a common case for filter profiles.
     if edge_x <= 0 or not np.any(edge_y > 0):
-        return interpolate(x, y_f, x_new_f), None
+        return interpolate(x, y_f, x_new_f), None, edge_y
     # A robust slope is estimated from the edge window. Without a usable slope,
     # keep the local fallback for the whole tail.
     statistics = _robust_log_slope(x, y_f, side, with_error=with_error)
     if statistics is None:
-        return interpolate(x, y_f, x_new_f), None
+        return interpolate(x, y_f, x_new_f), None, edge_y
     slope, slope_std = statistics
-
-    # Evaluate the power law only where it is well-defined: positive anchor,
-    # finite slope, and positive target wavelength.
-    extra = (1,) * (y_f.ndim - 1)
     positive = edge_y > 0
-    usable = positive & np.isfinite(slope)
+
+    # Anchor the tail at the robust level of the edge window instead of the
+    # last sample, so one outlying point cannot set the whole tail.
+    extra = (1,) * (y_f.ndim - 1)
+    size = min(7, len(x))
+    if side == 'left':
+        x_window = np.asarray(x, dtype=np.float64)[:size]
+        y_window = y_f[:size]
+    else:
+        x_window = np.asarray(x, dtype=np.float64)[-size:]
+        y_window = y_f[-size:]
+    positive_window = (y_window > 0) & (x_window > 0).reshape((-1, *extra))
+    if np.all(positive_window) and np.all(np.isfinite(slope)):
+        # The median commutes with the monotonic log, so the linear median
+        # gives the same line as the median log-value without logging the
+        # whole window. The copy keeps the partition from touching the input.
+        y_level = _median_all_valid(y_window.copy())
+        log_x_level = float(cast(float, np.median(np.log(x_window))))
+        log_ratio = cast(
+            npt.NDArray[np.floating],
+            slope * (np.log(edge_x) - log_x_level),
+        )
+        model_edge = y_level * np.exp(log_ratio)
+    else:
+        with np.errstate(over='ignore', invalid='ignore'):
+            edge_ratio = (edge_x / x_window).reshape((-1, *extra))
+            adjusted = y_window * edge_ratio ** slope[np.newaxis, ...]
+        adjusted = np.where(positive_window, adjusted, np.nan)
+        count = np.sum(positive_window, axis=0)
+        model_edge = _median_ignoring_nan(np.sort(adjusted, axis=0), count)
+    model_edge = cast(
+        npt.NDArray[np.floating],
+        np.where(
+            positive & np.isfinite(model_edge) & (model_edge > 0),
+            model_edge,
+            edge_y,
+        ),
+    )
+
+    # Evaluate the power law only where it is well-defined: positive fitted
+    # edge, finite slope, and positive target wavelength.
+    usable = positive & np.isfinite(slope) & (model_edge > 0)
     positive_target = x_new_f > 0
 
     # Perf: when every pixel and target is usable, evaluate the tail directly
@@ -202,14 +243,14 @@ def _power_law_tail(
             np.log(x_new_f / edge_x).reshape((-1, *extra)),
         )
         with np.errstate(over='ignore', invalid='ignore'):
-            values = edge_y * np.exp(slope[np.newaxis, ...] * delta)
+            values = model_edge[np.newaxis, ...] * np.exp(slope[np.newaxis, ...] * delta)
         if np.all(np.isfinite(values)):
             if slope_std is None:
-                return values, None
+                return values, None, model_edge
             slope_std_b = np.broadcast_to(slope_std[np.newaxis, ...], values.shape)
-            return values, slope_std_b
+            return values, slope_std_b, model_edge
 
-    safe_edge = cast(npt.NDArray[np.floating], np.where(positive, edge_y, 1.))
+    safe_edge = cast(npt.NDArray[np.floating], np.where(positive, model_edge, 1.))
     safe_slope = cast(npt.NDArray[np.floating], np.where(np.isfinite(slope), slope, 0.))
     safe_x_new = np.where(positive_target, x_new_f, edge_x)
     delta = cast(npt.NDArray[np.floating], np.log(safe_x_new / edge_x).reshape((-1, *extra)))
@@ -236,13 +277,13 @@ def _power_law_tail(
             invalid[invalid_rows], fallback, values[invalid_rows]
         )
     if slope_std is None:
-        return values, None
+        return values, None, model_edge
 
     # Broadcast the slope error to the output shape; pixels on the fallback
     # path carry no power-law slope error.
     slope_std_b = np.broadcast_to(slope_std[np.newaxis, ...], values.shape)
     slope_std_b = np.where(valid, slope_std_b, np.nan)
-    return values, cast(npt.NDArray[np.floating], slope_std_b)
+    return values, cast(npt.NDArray[np.floating], slope_std_b), model_edge
 
 def _extrapolation_std(
     y_std_edge: npt.NDArray[np.floating],
@@ -256,11 +297,12 @@ def _extrapolation_std(
     Adds the edge-value and slope terms of the log-log tail uncertainty.
 
     The edge value contributes `sigma_edge * y_new / y_edge`; an uncertain
-    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. The slope term is
-    model uncertainty: it is independent of `y_std_edge` and is not masked by a
-    zero measurement error. A zero edge stays exactly zero with zero
-    uncertainty; a non-positive edge is continued as a constant and keeps its
-    uncertainty.
+    slope adds `y_new * log(x_new/x_edge) * sigma_slope`. `y_edge` is the
+    fitted edge value for a power-law tail and the raw edge for a fallback. The
+    slope term is model uncertainty: it is independent of `y_std_edge` and is
+    not masked by a zero measurement error. A zero edge stays exactly zero with
+    zero uncertainty; a non-positive edge is continued as a constant and keeps
+    its uncertainty.
     """
     positive_edge = y_edge > 0
     ratio = np.ones_like(y_new, dtype=np.float64)
@@ -322,8 +364,10 @@ def extrapolate(
 
     A zero edge pixel stays zero with zero uncertainty (most likely it is a
     filter profile). A non-positive edge is continued as a constant. For a
-    positive edge, the tail follows the robust edge slope and its uncertainty
-    includes the relative edge error and the slope term.
+    positive edge, the tail follows a robust log-log line fitted to the edge
+    window and its uncertainty includes the relative edge error and the slope
+    term. The line is evaluated at the data edge, so one outlying edge sample
+    does not set the starting level of the tail.
 
     The slope term is a model uncertainty of the power-law tail, not a
     measurement error: it is added even when the input standard deviation is
@@ -357,7 +401,9 @@ def extrapolate(
         x_tail: npt.NDArray[np.integer | np.floating],
     ) -> None:
         """ Appends one extrapolated edge block and its uncertainty. """
-        y_tail, slope_std = _power_law_tail(x, y, x_tail, side, with_error=y_std is not None)
+        y_tail, slope_std, model_edge = _power_law_tail(
+            x, y, x_tail, side, with_error=y_std is not None
+        )
         x_blocks.append(x_tail)
         y_blocks.append(y_tail)
         if y_std is None:
@@ -365,7 +411,7 @@ def extrapolate(
         edge = 0 if side == 'left' else -1
         y_std_blocks.append(_extrapolation_std(
             cast(npt.NDArray[np.floating], np.asarray(y_std[edge])),  # pyright: ignore[reportAny]
-            cast(npt.NDArray[np.floating], np.asarray(y[edge])),  # pyright: ignore[reportAny]
+            model_edge,
             y_tail, x_first if side == 'left' else x_last, x_tail, slope_std,
         ))
 

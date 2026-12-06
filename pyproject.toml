@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "astrocolor"
-version = "0.1.2"
+version = "0.1.2.post1"
 description = "Synthetic photometry, spectral reconstruction and true-color imaging for astronomy"
 readme = "README.md"
 license = "MIT"

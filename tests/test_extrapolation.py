@@ -213,3 +213,33 @@ def test_none_std_still_means_no_uncertainty() -> None:
     spectrum = Spectrum([500., 505., 510.], [1., 2., 3.])
     requested = np.array([490., 495., 500., 505., 510., 515., 520.])
     assert spectrum.determine_at_trusted_wavelengths(requested).uncertainty is None
+
+
+def test_extrapolation_starts_from_the_fitted_edge_level() -> None:
+    """ A low last sample must not set the level of the extrapolated tail. """
+    nm = np.arange(500., 550., 5.)
+    values = np.array([0.5, 1., 1., 1., 1., 1., 1., 1., 1., 0.5])
+    spectrum = Spectrum(nm, values)
+    requested = np.arange(500, 561, 5, dtype=int)
+
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+    extrapolated = result.spectral_dist[result.wavelength_nm > nm[-1]]
+
+    np.testing.assert_allclose(extrapolated, np.ones(extrapolated.size))
+
+
+def test_extrapolation_fits_the_whole_edge_window() -> None:
+    """ An outlier at the edge must not anchor the power-law tail. """
+    nm = np.arange(500., 536., 5.)
+    values = (nm / 500.) ** -2
+    values[-1] = 0.1
+    spectrum = Spectrum(nm, values)
+    requested = np.arange(500, 561, 5, dtype=int)
+
+    result = spectrum.determine_at_trusted_wavelengths(requested)
+    extrapolated = cast(
+        npt.NDArray[np.bool_], result.wavelength_nm > nm[-1]
+    )
+    expected = (result.wavelength_nm[extrapolated] / 500.) ** -2
+
+    np.testing.assert_allclose(result.spectral_dist[extrapolated], expected, rtol=1e-12)
