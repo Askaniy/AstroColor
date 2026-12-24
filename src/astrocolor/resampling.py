@@ -12,20 +12,48 @@ from scipy.sparse import csr_matrix
 from .errors import DuplicateWavelengthsError
 
 
+def dense_binning_grid(
+    x: npt.NDArray[np.integer | np.floating],
+    step: int,
+) -> npt.NDArray[np.integer]:
+    """
+    Builds the output grid for dense binning of the input range.
+
+    Candidate bins are centered on multiples of `step`. An edge bin is kept
+    only when its overlap with the input range is strictly larger than half
+    the bin width; otherwise the grid boundary moves to the next interior bin.
+    """
+    x_f = np.asarray(x, dtype=np.float64)
+    x_min = cast(float, x_f[0])
+    x_max = cast(float, x_f[-1])
+    half = 0.5 * step
+    first = cast(int, np.floor(x_min / step))
+    last = cast(int, np.ceil(x_max / step))
+    centers = np.arange(first, last + 1, dtype=np.int64) * step
+    overlap = (
+        np.minimum(centers + half, x_max)
+        - np.maximum(centers - half, x_min)
+    )
+    return cast(npt.NDArray[np.integer], centers[overlap > half])
+
 def _spectral_binning_edges(
     x: npt.NDArray[np.integer | np.floating],
     x_new: npt.NDArray[np.integer | np.floating],
     step: float,
     x_diff: npt.NDArray[np.integer | np.floating]
-) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.integer], npt.NDArray[np.floating]]:
+) -> tuple[
+    npt.NDArray[np.floating],
+    npt.NDArray[np.integer],
+    npt.NDArray[np.floating],
+]:
     """
-    Returns the bin edges and their positions inside the input grid.
+    Returns the covered bin widths and edge positions in the input grid.
 
     `intervals[k]` is the input segment containing edge `k`, and `fractions[k]`
-    is its relative position inside that segment. Values outside the input
-    range are linearly extrapolated through the first or last segment.
-    `x` must be sorted and strictly increasing; duplicate wavelengths are
-    rejected because they create zero-width intervals.
+    is its relative position inside that segment. Edges are clipped to the
+    input range, so missing parts of edge bins are neither extrapolated nor
+    counted in their width. `x` must be sorted and strictly increasing;
+    duplicate wavelengths are rejected because they create zero-width intervals.
     """
     x = np.asarray(x, dtype=np.float64)
     x_new = np.asarray(x_new, dtype=np.float64)
@@ -43,20 +71,22 @@ def _spectral_binning_edges(
     edges = np.empty(x_new.size + 1, dtype=np.float64)
     edges[:-1] = x_new - 0.5 * step
     edges[-1] = x_new[-1] + 0.5 * step
+    _ = np.clip(edges, cast(float, x[0]), cast(float, x[-1]), out=edges)
+    widths = np.diff(edges)
     # `side='right'` maps an edge exactly on a node to the next segment with a
     # zero fraction, so adjacent bins share the node without counting it twice.
     indices = np.searchsorted(x, edges, side='right')
     intervals = np.clip(indices - 1, 0, n - 2)
     fractions = (edges - x[intervals]) / x_diff[intervals]
     return (
-        edges,
+        cast(npt.NDArray[np.floating], widths),
         cast(npt.NDArray[np.integer], intervals),
         cast(npt.NDArray[np.floating], fractions),
     )
 
 def _partial_bin_coefficients(
     x_diff: float,
-    step: float,
+    bin_width: float,
     start_fraction: float,
     end_fraction: float
 ) -> tuple[float, float] | None:
@@ -64,17 +94,17 @@ def _partial_bin_coefficients(
     Returns the two endpoint weights for a partially covered input segment.
 
     The overlap is `[start_fraction, end_fraction]` of a segment with length
-    `x_diff`; the weights are normalized by the output bin width `step`. The
-    integral of the linear interpolant over the overlap is a trapezoid, so each
-    endpoint receives half of the overlap length plus its triangular part.
-    Returns `None` for an empty overlap.
+    `x_diff`; the weights are normalized by the covered output bin width
+    `bin_width`. The integral of the linear interpolant over the overlap is a
+    trapezoid, so each endpoint receives half of the overlap length plus its
+    triangular part. Returns `None` for an empty overlap.
     """
     if end_fraction <= start_fraction:
         return None
     width = x_diff * (end_fraction - start_fraction)
     return (
-        0.5 * width * ((1. - start_fraction) + (1. - end_fraction)) / step,
-        0.5 * width * (start_fraction + end_fraction) / step,
+        0.5 * width * ((1. - start_fraction) + (1. - end_fraction)) / bin_width,
+        0.5 * width * (start_fraction + end_fraction) / bin_width,
     )
 
 def spectral_binning_operator(
@@ -87,14 +117,18 @@ def spectral_binning_operator(
     Builds the binning operator `A` such that `y_new = A @ y` as a sparse matrix.
 
     The operator integrates the piecewise-linear interpolant through the input
-    samples over every output bin. Each output bin touches only the input
-    segments that cross its two edges, so the operator has O(n + m) non-zero
-    elements instead of an `n x n` identity matrix. Empty bins are filled by the
-    same interpolant, which makes the operator suitable for dense grids with
-    gaps.
+    samples over every output bin. Edge bins are clipped to the input range and
+    normalized by their covered width, so missing edge parts are not
+    extrapolated. Each output bin touches only the input segments that cross its
+    two edges, so the operator has O(n + m) non-zero elements instead of an
+    `n x n` identity matrix. Empty bins inside gaps are filled by the same
+    interpolant, which makes the operator suitable for dense grids with gaps.
     """
-    _, intervals, fractions = _spectral_binning_edges(x, x_new, step, x_diff)
+    widths, intervals, fractions = _spectral_binning_edges(
+        x, x_new, step, x_diff
+    )
     x_diff_f = np.asarray(x_diff, dtype=np.float64)
+    width_f = np.asarray(widths, dtype=np.float64)
     output_size = np.asarray(x_new).size
     partial_rows: list[int] = []
     partial_columns: list[int] = []
@@ -103,6 +137,9 @@ def spectral_binning_operator(
     full_rows: list[npt.NDArray[np.integer]] = []
 
     for output_index in range(output_size):
+        bin_width = cast(float, width_f[output_index])
+        if bin_width <= 0.:
+            continue
         left_interval = cast(int, intervals[output_index])
         right_interval = cast(int, intervals[output_index + 1])
         left_fraction = cast(float, fractions[output_index])
@@ -128,7 +165,7 @@ def spectral_binning_operator(
         for interval, start_fraction, end_fraction in partials:
             coefficients = _partial_bin_coefficients(
                 cast(float, x_diff_f[interval]),
-                step,
+                bin_width,
                 start_fraction,
                 end_fraction,
             )
@@ -145,7 +182,9 @@ def spectral_binning_operator(
     if full_intervals:
         interior_intervals = np.concatenate(full_intervals)
         interior_rows = np.concatenate(full_rows)
-        interior_values = 0.5 * x_diff_f[interior_intervals] / step
+        interior_values = (
+            0.5 * x_diff_f[interior_intervals] / width_f[interior_rows]
+        )
         rows = np.concatenate((rows, interior_rows, interior_rows))
         columns = np.concatenate(
             (columns, interior_intervals, interior_intervals + 1)
@@ -194,9 +233,11 @@ def spectral_binning(
     for values, vectorized, and does not materialize an `n x n` operator.
 
     The value path integrates the same piecewise-linear interpolant as
-    `spectral_binning_operator()`. Empty bins are filled by that interpolant,
-    so a dense grid with gaps is supported: a bin inside a gap receives the
-    linear bridge between the samples surrounding the gap.
+    `spectral_binning_operator()`. Edge bins are clipped to the input range and
+    normalized by their covered width, so missing edge parts are not
+    extrapolated. Empty bins inside gaps are filled by that interpolant, so a
+    dense grid with gaps is supported: a bin inside a gap receives the linear
+    bridge between the samples surrounding the gap.
 
     Standard deviations are propagated through the same linear operator as the
     values, so independent errors are combined by their variances rather than
@@ -204,7 +245,9 @@ def spectral_binning(
     """
     n = cast(int, y.shape[0])
     spatial_shape = y.shape[1:]
-    _, intervals, fractions = _spectral_binning_edges(x, x_new, step, x_diff)
+    widths, intervals, fractions = _spectral_binning_edges(
+        x, x_new, step, x_diff
+    )
     x_diff_f = np.asarray(x_diff, dtype=np.float64)
     # Cumulative trapezoidal integral at the input nodes.
     cdf = np.empty((n, *spatial_shape), dtype=np.float64)
@@ -224,7 +267,13 @@ def spectral_binning(
         left_values * fraction
         + 0.5 * (right_values - left_values) * fraction**2
     )
-    y_new = np.diff(edge_cdf, axis=0) / step
+    bin_widths = np.asarray(widths).reshape((-1, *extra))
+    y_new = np.divide(
+        np.diff(edge_cdf, axis=0),
+        bin_widths,
+        out=np.zeros_like(edge_cdf[:-1]),
+        where=bin_widths > 0.,
+    )
     y_std_new = None
     if y_std is not None:
         operator = spectral_binning_operator(x, x_new, step, x_diff)

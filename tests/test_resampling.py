@@ -2,6 +2,8 @@
 Tests for spectral resampling.
 """
 
+from typing import cast
+
 import numpy as np
 import pytest
 
@@ -24,7 +26,11 @@ class TestSpectralBinning:
         x_new = np.arange(400, 700, step)
         x_diff = np.diff(x)
         y_new, _ = spectral_binning(x, y, None, x_new, step, x_diff)
-        np.testing.assert_allclose(y_new, x_new / 100, rtol=0.1)
+        left = np.maximum(x_new - 0.5 * step, cast(float, x[0]))
+        right = np.minimum(x_new + 0.5 * step, cast(float, x[-1]))
+        width = np.maximum(right - left, 0.)
+        expected = np.where(width > 0., 0.5 * (left + right) / 100., 0.)
+        np.testing.assert_allclose(y_new, expected)
 
     def test_duplicate_x_is_rejected(self):
         x = np.array([400., 400., 405.])
@@ -43,9 +49,32 @@ class TestSpectralBinning:
         y_new, _ = spectral_binning(x, values, None, x_new, 5., x_diff)
 
         operator = spectral_binning_operator(x, x_new, 5., x_diff)
-        np.testing.assert_allclose(y_new, x_new)
-        np.testing.assert_allclose(operator @ values, x_new)
+        expected = np.array([1.25, 5.])
+        np.testing.assert_allclose(y_new, expected)
+        np.testing.assert_allclose(operator @ values, expected)
         np.testing.assert_allclose(operator @ np.ones(2), np.ones(2))
+
+    def test_zero_coverage_bins_are_empty_and_partial_edges_are_normalized(self):
+        x = np.array([0., 10.])
+        x_new = np.arange(-10., 25., 5.)
+        values = x.copy()
+        std = np.array([0.3, 0.4])
+        x_diff = np.diff(x)
+
+        y_new, y_std_new = spectral_binning(
+            x, values, std, x_new, 5., x_diff
+        )
+        operator = spectral_binning_operator(x, x_new, 5., x_diff)
+
+        expected = np.array([0., 0., 1.25, 5., 8.75, 0., 0.])
+        np.testing.assert_allclose(y_new, expected)
+        np.testing.assert_allclose(operator @ values, expected)
+        np.testing.assert_allclose(
+            operator @ np.ones(2), [0., 0., 1., 1., 1., 0., 0.]
+        )
+        variance = operator.multiply(operator) @ (std**2)
+        assert y_std_new is not None
+        np.testing.assert_allclose(y_std_new, np.sqrt(variance))
 
     def test_gap_is_filled_by_the_linear_bridge(self):
         x = np.array([400., 401., 410., 411.])
@@ -55,7 +84,7 @@ class TestSpectralBinning:
 
         y_new, _ = spectral_binning(x, values, None, x_new, 5., x_diff)
 
-        np.testing.assert_allclose(y_new, x_new / 100.)
+        np.testing.assert_allclose(y_new, [4.0125, 4.05, 4.0925])
 
     def test_flux_is_conserved_by_the_piecewise_linear_model(self):
         # The input nodes include both outer bin edges, so the output bins
@@ -81,5 +110,7 @@ class TestSpectralBinning:
         y_new, _ = spectral_binning(x, values, None, x_new, 5., np.diff(x))
 
         assert y_new.shape == (x_new.size, 2)
-        expected = np.repeat((x_new / 100.)[:, np.newaxis], 2, axis=1)
+        expected = np.repeat(
+            np.array([4.0125, 4.05, 4.0925])[:, np.newaxis], 2, axis=1
+        )
         np.testing.assert_allclose(y_new, expected)

@@ -978,7 +978,9 @@ class TestDenseNonUniformBinning:
 
         spectrum = ac.Spectrum(nm, np.ones_like(nm))
 
-        assert spectrum.wavelength_nm.size == 541
+        assert spectrum.wavelength_nm.size == 539
+        assert spectrum.wavelength_nm[0] == 305
+        assert spectrum.wavelength_nm[-1] == 2995
         np.testing.assert_allclose(spectrum.spectral_dist, 1.)
 
     def test_dense_grid_with_uncertainty_uses_sparse_operator(
@@ -997,7 +999,7 @@ class TestDenseNonUniformBinning:
         spectrum = ac.Spectrum(nm, np.ones_like(nm), std)
 
         assert spectrum.covariance_matrix is not None
-        assert spectrum.covariance_matrix.shape == (541, 541)
+        assert spectrum.covariance_matrix.shape == (539, 539)
         assert np.all(np.isfinite(spectrum.covariance_matrix))
 
     def test_dense_values_do_not_depend_on_uncertainty(self):
@@ -1044,9 +1046,59 @@ class TestDenseNonUniformBinning:
         nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])
         spectrum = ac.Spectrum(nm, nm / 100.)
 
-        expected_nm = np.arange(500, 546, 5)
+        expected_nm = np.arange(505, 545, 5)
         np.testing.assert_array_equal(spectrum.wavelength_nm, expected_nm)
-        np.testing.assert_allclose(spectrum.spectral_dist, expected_nm / 100.)
+        expected_dist = expected_nm / 100.
+        expected_dist[-1] = 539.75 / 100.
+        np.testing.assert_allclose(spectrum.spectral_dist, expected_dist)
+
+    @pytest.mark.parametrize(('start', 'end', 'expected'), [
+        pytest.param(402.6, 447.4, np.arange(405, 450, 5), id='zero coverage'),
+        pytest.param(400.1, 449.9, np.arange(405, 450, 5), id='below half coverage'),
+        pytest.param(400., 450., np.arange(405, 450, 5), id='exact half coverage'),
+        pytest.param(399.9, 505.1, np.arange(400, 510, 5), id='partial edges kept'),
+        pytest.param(397.5, 452.5, np.arange(400, 455, 5), id='full coverage'),
+        pytest.param(475.04, 935.16, np.arange(480, 940, 5), id='TRAPPIST-1'),
+        pytest.param(474.975, 934.975, np.arange(475, 935, 5), id='Neptune'),
+    ])
+    def test_dense_edge_bins_require_more_than_half_coverage(
+        self,
+        start: float,
+        end: float,
+        expected: npt.NDArray[np.integer],
+    ) -> None:
+        nm = np.linspace(start, end, 4000)
+        spectrum = ac.Spectrum(nm, np.ones_like(nm))
+
+        np.testing.assert_array_equal(spectrum.wavelength_nm, expected)
+
+    def test_dense_partial_edge_bins_are_normalized_by_covered_width(self):
+        nm = np.linspace(399.9, 505.1, 800)
+        std = np.full(nm.size, 0.3)
+        spectrum = ac.Spectrum(nm, nm)
+        with_uncertainty = ac.Spectrum(nm, nm, std)
+
+        assert spectrum.wavelength_nm[0] == 400
+        assert spectrum.wavelength_nm[-1] == 505
+        np.testing.assert_allclose(cast(float, spectrum.spectral_dist[0]), 401.2)
+        np.testing.assert_allclose(cast(float, spectrum.spectral_dist[-1]), 503.8)
+        np.testing.assert_allclose(
+            with_uncertainty.wavelength_nm, spectrum.wavelength_nm
+        )
+        np.testing.assert_allclose(
+            with_uncertainty.spectral_dist, spectrum.spectral_dist
+        )
+        assert with_uncertainty.standard_deviation is not None
+        assert np.all(np.isfinite(with_uncertainty.standard_deviation))
+        assert np.all(with_uncertainty.standard_deviation > 0.)
+
+    def test_dense_edge_bins_fully_covered_keep_plain_average(self):
+        nm = np.linspace(402., 502.6, 800)
+        spectrum = ac.Spectrum(nm, nm)
+
+        assert spectrum.wavelength_nm[0] == 405
+        assert spectrum.wavelength_nm[-1] == 500
+        np.testing.assert_allclose(spectrum.spectral_dist, spectrum.wavelength_nm)
 
     def test_dense_grid_with_gaps_supports_sets_and_cubes(self):
         nm = np.array([500., 502., 510., 512., 520., 522., 530., 532., 540., 542.])

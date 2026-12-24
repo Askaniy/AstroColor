@@ -54,6 +54,7 @@ from .extrapolation import extrapolate
 from .interpolation import interpolate, interpolation_weights
 from .resampling import (
     agglomerate,
+    dense_binning_grid,
     spectral_binning,
     spectral_binning_operator,
     trapezoid_weights,
@@ -364,7 +365,7 @@ class SpectralObject(SpectralAxisObject):
             )
         else:
             nm_uniform, sd, uncertainty_obj = self._resample_spectrum(
-                nm, sd, uncertainty_obj, diff, nm_0, nm_1
+                nm, sd, uncertainty_obj, diff, nm_0
             )
         self.wavelength_nm = nm_uniform
         self.spectral_dist = sd
@@ -471,7 +472,6 @@ class SpectralObject(SpectralAxisObject):
         uncertainty: Uncertainty | None,
         diff: npt.NDArray[np.integer | np.floating],
         nm_0: float,
-        nm_1: float,
     ) -> tuple[
         npt.NDArray[np.integer],
         npt.NDArray[np.floating],
@@ -491,7 +491,7 @@ class SpectralObject(SpectralAxisObject):
             # Option 2: a very narrow spectrum.
             return self._resample_narrow(nm, sd, uncertainty, nm_0)
         # Option 3: dense grid, with or without gaps.
-        return self._resample_dense(nm, sd, uncertainty, diff, nm_0, nm_1)
+        return self._resample_dense(nm, sd, uncertainty, diff)
 
     def _resample_loose(
         self,
@@ -646,15 +646,13 @@ class SpectralObject(SpectralAxisObject):
         sd: npt.NDArray[np.floating],
         uncertainty: Uncertainty | None,
         diff: npt.NDArray[np.integer | np.floating],
-        nm_0: float,
-        nm_1: float,
     ) -> tuple[
         npt.NDArray[np.integer],
         npt.NDArray[np.floating],
         Uncertainty | None,
     ]:
         """ Flux-conserving binning of a dense grid, with or without gaps. """
-        nm_uniform = self.uniform_grid(nm_0, nm_1)
+        nm_uniform = dense_binning_grid(nm, nm_step)
         # The same operator is used for values and covariance, so gaps are
         # bridged by the piecewise-linear interpolant and correlations survive
         # resampling.
