@@ -958,6 +958,8 @@ class SpectralObject(SpectralAxisObject):
         Returns a copy covering the requested wavelength range, resampling or
         extrapolating only when the range extends beyond the current grid.
         Does not clip the result. See `get_spectrometry()` for the general case.
+        Edge extrapolation fits a robust log-log tail whose slope is optionally
+        clipped by `Config.extrapolation_slope_bounds`.
         """
         requested_wavelengths = np.atleast_1d(np.asarray(requested_wavelengths))
         if requested_wavelengths.size == 0:

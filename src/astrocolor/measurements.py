@@ -353,10 +353,12 @@ def get_spectrometry(
     based on which a uniform grid is constructed.
 
     If the source does not cover the requested range, the missing part is
-    extrapolated. The `overlap` policy controls whether that is reported. The
-    independent `clip` flag controls only the returned wavelength grid: whether
-    the result is finally limited to the requested grid or keeps the grid
-    produced by the source.
+    extrapolated with a robust log-log tail; `Config.extrapolation_slope_bounds`,
+    when set, clips the fitted log-log slope of that tail. The
+    `overlap` policy controls whether that is reported. The independent `clip`
+    flag controls only the returned wavelength grid: whether the result is
+    finally limited to the requested grid or keeps the grid produced by the
+    source.
 
     Args:
     - requested_wavelengths: Wavelength values to determine at.

@@ -8,10 +8,12 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from astrocolor import SpectralSet, Spectrum
+from astrocolor import Config, SpectralSet, Spectrum, get_spectrometry
 from astrocolor.extrapolation import (
     _extrapolation_std,  # pyright: ignore[reportPrivateUsage]
+    _power_law_tail,  # pyright: ignore[reportPrivateUsage]
     _robust_log_slope,  # pyright: ignore[reportPrivateUsage]
+    extrapolate,
 )
 
 # === Extrapolation Tests ===
@@ -126,6 +128,189 @@ class TestRobustLogSlope:
         assert with_error is not None and without_error is not None
         np.testing.assert_array_equal(with_error[0], without_error[0])
         assert without_error[1] is None
+
+
+def _edge_slope(
+    x: npt.NDArray[np.integer],
+    y: npt.NDArray[np.floating],
+    x1: int,
+    x2: int,
+) -> float:
+    index1 = int(np.where(x == x1)[0][0])  # pyright: ignore[reportAny]
+    index2 = int(np.where(x == x2)[0][0])  # pyright: ignore[reportAny]
+    return float(np.log(y[index2] / y[index1]) / np.log(x2 / x1))  # pyright: ignore[reportAny]
+
+
+class TestSlopeBounds:
+    """ Clipping the robust log-log slope to optional physical bounds. """
+
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    @pytest.mark.parametrize(('power', 'expected'), [(30., 10.), (-20., -5.)])
+    def test_clips_slope(
+        self, side: Literal['left', 'right'], power: float, expected: float
+    ) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = (nm / 480.) ** power
+        if side == 'left':
+            requested = np.array([355, 480], dtype=np.int64)
+            x1, x2 = 355, 475
+        else:
+            requested = np.array([480, 720], dtype=np.int64)
+            x1, x2 = 605, 720
+        x, y, _ = extrapolate(
+            nm, values, None, requested, 5, slope_bounds=(-5., 10.)
+        )
+        assert _edge_slope(x, y, x1, x2) == pytest.approx(expected, rel=1e-12)
+
+    def test_slope_error_is_measured_around_unclipped_median(self) -> None:
+        rng = np.random.default_rng(11)
+        x = np.arange(480., 601., 5.)
+        y = (x[:, np.newaxis] / 480.) ** 20. * (
+            1. + 0.05 * rng.standard_normal((x.size, 8))
+        )
+        tail_x = np.array([400., 460.])
+        unbounded_values, unbounded_std, _ = _power_law_tail(
+            x, y, tail_x, 'left'
+        )
+        bounded_values, bounded_std, _ = _power_law_tail(
+            x, y, tail_x, 'left', resolved_slope_bounds=(0., 5.)
+        )
+        assert unbounded_std is not None and bounded_std is not None
+        assert not np.allclose(bounded_values, unbounded_values)
+        np.testing.assert_allclose(bounded_std, unbounded_std)
+        assert np.all(bounded_std > 0.)
+
+    def test_slope_bounds_precedence(self) -> None:
+        original = Config.extrapolation_slope_bounds
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = (nm / 480.) ** 30.
+        requested = np.array([355, 480], dtype=np.int64)
+        with Config.override(extrapolation_slope_bounds=(-5., 10.)):
+            x_config, y_config, _ = extrapolate(nm, values, None, requested, 5)
+            x_none, y_none, _ = extrapolate(
+                nm, values, None, requested, 5, slope_bounds=None
+            )
+            x_explicit, y_explicit, _ = extrapolate(
+                nm, values, None, requested, 5, slope_bounds=(0., 2.)
+            )
+            x_unbounded, y_unbounded, _ = extrapolate(
+                nm, values, None, requested, 5, slope_bounds=(-np.inf, np.inf)
+            )
+        assert Config.extrapolation_slope_bounds == original
+        x_default, y_default, _ = extrapolate(nm, values, None, requested, 5)
+        assert _edge_slope(x_config, y_config, 355, 475) == pytest.approx(10., rel=1e-12)
+        assert _edge_slope(x_none, y_none, 355, 475) == pytest.approx(10., rel=1e-12)
+        assert _edge_slope(x_explicit, y_explicit, 355, 475) == pytest.approx(2., rel=1e-12)
+        assert _edge_slope(x_unbounded, y_unbounded, 355, 475) == pytest.approx(30., rel=1e-12)
+        assert _edge_slope(x_default, y_default, 355, 475) == pytest.approx(30., rel=1e-12)
+
+    def test_one_sided_infinite_bounds(self) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = (nm / 480.) ** 30.
+        requested = np.array([355, 480], dtype=np.int64)
+        x_upper, y_upper, _ = extrapolate(
+            nm, values, None, requested, 5, slope_bounds=(-np.inf, 10.)
+        )
+        x_lower, y_lower, _ = extrapolate(
+            nm, values, None, requested, 5, slope_bounds=(20., np.inf)
+        )
+        assert _edge_slope(x_upper, y_upper, 355, 475) == pytest.approx(10., rel=1e-12)
+        assert _edge_slope(x_lower, y_lower, 355, 475) == pytest.approx(30., rel=1e-12)
+
+    def test_config_bounds_apply_to_public_extrapolation(self) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        spectrum = Spectrum(nm, (nm / 480.) ** 30.)
+        requested = np.array([355, 480], dtype=np.int64)
+        unbounded = get_spectrometry(
+            spectrum, requested, clip=True, overlap='extrapolate'
+        )
+        with Config.override(extrapolation_slope_bounds=(-5., 10.)):
+            bounded = get_spectrometry(
+                spectrum, requested, clip=True, overlap='extrapolate'
+            )
+        assert not np.allclose(bounded.spectral_dist, unbounded.spectral_dist)
+        x_expected, y_expected, _ = extrapolate(
+            nm, (nm / 480.) ** 30., None, requested, 5, slope_bounds=(-5., 10.)
+        )
+        tail = x_expected <= 480
+        np.testing.assert_allclose(bounded.spectral_dist, y_expected[tail])
+
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    @pytest.mark.parametrize('bounds', [None, (-5., 10.)])
+    def test_positive_edge_without_slope_is_constant(
+        self,
+        side: Literal['left', 'right'],
+        bounds: tuple[float, float] | None,
+    ) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = np.zeros(nm.size, dtype=np.float64)
+        if side == 'left':
+            values[0] = 10.
+            requested = np.array([355, 480], dtype=np.int64)
+        else:
+            values[-1] = 10.
+            requested = np.array([480, 720], dtype=np.int64)
+        x, y, _ = extrapolate(
+            nm, values, None, requested, 5, slope_bounds=bounds
+        )
+        tail = x < 480 if side == 'left' else x > 600
+        np.testing.assert_allclose(y[tail], 10.)
+
+    @pytest.mark.parametrize('spatial_shape', [(3,), (2, 2)])
+    def test_bounds_apply_per_pixel_and_keep_non_positive_edges(
+        self, spatial_shape: tuple[int, ...]
+    ) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = np.zeros((nm.size, *spatial_shape), dtype=np.float64)
+        flat = values.reshape(nm.size, -1)
+        flat[:, 0] = (nm / 480.) ** 30.
+        flat[:, 1] = -2.
+        requested = np.array([355, 480], dtype=np.int64)
+        x, y, _ = extrapolate(
+            nm, values, None, requested, 5, slope_bounds=(-5., 10.)
+        )
+        tail = x < 480
+        tail_values = y[tail].reshape(int(np.sum(tail)), -1)
+        assert _edge_slope(x[tail], tail_values[:, 0], 355, 475) == pytest.approx(10., rel=1e-12)
+        np.testing.assert_allclose(tail_values[:, 1], -2.)
+        np.testing.assert_allclose(tail_values[:, 2:], 0.)
+
+    @pytest.mark.parametrize(
+        'bounds',
+        [
+            (10., -5.),
+            (float('nan'), 10.),
+            (float('inf'), 10.),
+            (float('inf'), float('inf')),
+            (float('-inf'), float('-inf')),
+            (10., float('-inf')),
+            (1.,),
+            (1., 2., 3.),
+            ('a', 'b'),
+            (None, 1.),
+        ],
+    )
+    def test_invalid_slope_bounds_raise(self, bounds: object) -> None:
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = np.ones(nm.size, dtype=np.float64)
+        requested = np.array([355, 480], dtype=np.int64)
+        with pytest.raises(ValueError):
+            _ = extrapolate(
+                nm, values, None, requested, 5,
+                slope_bounds=cast(tuple[float, float], bounds),
+            )
+
+    def test_invalid_config_slope_bounds_raise(self) -> None:
+        original = Config.extrapolation_slope_bounds
+        nm = np.arange(480, 601, 5, dtype=np.int64)
+        values = np.ones(nm.size, dtype=np.float64)
+        requested = np.array([355, 480], dtype=np.int64)
+        with (
+            Config.override(extrapolation_slope_bounds=(10., -5.)),
+            pytest.raises(ValueError),
+        ):
+            _ = extrapolate(nm, values, None, requested, 5)
+        assert Config.extrapolation_slope_bounds == original
 
 
 def test_negative_edge_keeps_its_uncertainty() -> None:

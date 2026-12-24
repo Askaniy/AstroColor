@@ -2,7 +2,8 @@
 Global settings for paths, network access, SVO endpoints and uncertainty handling.
 
 `Config` controls filter lookup locations, SVO FPS downloads, catalog refresh
-frequency, cube batching and whether cube uncertainties are processed.
+frequency, cube batching, edge extrapolation slope bounds and whether cube
+uncertainties are processed.
 
 The settings are process-wide class attributes, not a per-object snapshot: each
 operation reads the current value when it runs. Changing a flag therefore also
@@ -29,6 +30,22 @@ class Config:
     `Config.override()` over direct assignment in any code that needs a
     temporary value.
     """
+
+    # Physical bounds for the robust log-log slope used when extrapolating a
+    # spectral edge. None keeps the unbounded estimator. A tuple (minimum,
+    # maximum) clips the fitted slope; for example (-5., 10.) prevents noisy
+    # short-wavelength edges from producing a power law that grows
+    # unrealistically towards shorter wavelengths. The endpoints may be
+    # infinite: -inf minimum or +inf maximum leaves that side unbounded.
+    # This is a physical prior on the point estimate only: the reported slope
+    # uncertainty is still measured around the unclipped median.
+    # The bounds are most useful for noisy positive edges where a slope is
+    # estimated; a sparse positive edge without a usable slope pair already
+    # falls back to a constant and is unaffected by this setting.
+    # Read dynamically on every extrapolation call; use Config.override() for
+    # temporary changes. Passing a tuple directly to extrapolate() overrides
+    # the setting for one call, including (-inf, inf) to disable bounds.
+    extrapolation_slope_bounds: tuple[float, float] | None = None
 
     # Processing spectral cubes to generate images requires a significant amount of RAM.
     # If the pixel limit is exceeded, the image will be split into batches and then reassembled.

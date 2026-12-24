@@ -2,12 +2,49 @@
 Robust log-log extrapolation of spectral edges.
 """
 
+from math import inf, isfinite
 from typing import Literal, cast, overload
 
 import numpy as np
 import numpy.typing as npt
 
+from .config import Config
 from .interpolation import interpolate
+
+SlopeBounds = tuple[float, float]
+
+
+def _validate_slope_bounds(
+    slope_bounds: SlopeBounds | None,
+) -> SlopeBounds | None:
+    """
+    Validate and normalize optional physical bounds for a log-log slope.
+
+    `-inf` as the minimum leaves the lower side unbounded and `+inf` as the
+    maximum leaves the upper side unbounded. A fully unbounded pair
+    `(-inf, inf)` normalizes to `None`, so clipping can be skipped entirely.
+    """
+    if slope_bounds is None:
+        return None
+    try:
+        lower, upper = slope_bounds
+        lower_f = float(lower)
+        upper_f = float(upper)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f'invalid slope_bounds: {slope_bounds!r}; expected a (min, max) pair'
+        ) from error
+    if (
+        (not isfinite(lower_f) and lower_f != -inf)
+        or (not isfinite(upper_f) and upper_f != inf)
+        or lower_f > upper_f
+    ):
+        raise ValueError(
+            f'invalid slope_bounds: {slope_bounds!r}; expected min <= max with only outer -inf/+inf allowed'
+        )
+    if lower_f == -inf and upper_f == inf:
+        return None
+    return lower_f, upper_f
 
 
 def _median_ignoring_nan(
@@ -156,6 +193,7 @@ def _power_law_tail(
     x_new: npt.NDArray[np.integer | np.floating],
     side: Literal['left', 'right'],
     with_error: bool = True,
+    resolved_slope_bounds: SlopeBounds | None = None,
 ) -> tuple[
     npt.NDArray[np.floating],
     npt.NDArray[np.floating] | None,
@@ -166,9 +204,14 @@ def _power_law_tail(
     window.
 
     Returns the tail values, the optional per-point robust slope error, and the
-    fitted line evaluated at the data edge. Pixels without a usable positive
-    slope, and non-positive edges, keep the local `interpolate()` behavior
-    (constant or linear fallback) and their raw edge value.
+    fitted line evaluated at the data edge. A positive edge without a usable
+    positive slope pair continues as a constant at its raw edge value.
+    Non-positive edges keep the local `interpolate()` behavior (constant or
+    linear fallback) and their raw edge value. `resolved_slope_bounds` must
+    already be validated and clips the fitted slope without changing either
+    fallback. The slope error is still measured around the unclipped median:
+    the bounds are a physical prior on the point estimate, not a replacement
+    for the robust estimator's uncertainty.
     """
     y_f = np.asarray(y, dtype=np.float64)
     x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
@@ -182,13 +225,16 @@ def _power_law_tail(
     # This is a common case for filter profiles.
     if edge_x <= 0 or not np.any(edge_y > 0):
         return interpolate(x, y_f, x_new_f), None, edge_y
-    # A robust slope is estimated from the edge window. Without a usable slope,
-    # keep the local fallback for the whole tail.
     statistics = _robust_log_slope(x, y_f, side, with_error=with_error)
     if statistics is None:
         return interpolate(x, y_f, x_new_f), None, edge_y
     slope, slope_std = statistics
+    if resolved_slope_bounds is not None:
+        # Prior on the point estimate only: slope_std keeps describing the
+        # unclipped robust estimator around its measured median.
+        slope = np.clip(slope, *resolved_slope_bounds)
     positive = edge_y > 0
+    has_slope = np.isfinite(slope)
 
     # Anchor the tail at the robust level of the edge window instead of the
     # last sample, so one outlying point cannot set the whole tail.
@@ -201,7 +247,7 @@ def _power_law_tail(
         x_window = np.asarray(x, dtype=np.float64)[-size:]
         y_window = y_f[-size:]
     positive_window = (y_window > 0) & (x_window > 0).reshape((-1, *extra))
-    if np.all(positive_window) and np.all(np.isfinite(slope)):
+    if np.all(positive_window) and np.all(has_slope):
         # The median commutes with the monotonic log, so the linear median
         # gives the same line as the median log-value without logging the
         # whole window. The copy keeps the partition from touching the input.
@@ -219,18 +265,20 @@ def _power_law_tail(
         adjusted = np.where(positive_window, adjusted, np.nan)
         count = np.sum(positive_window, axis=0)
         model_edge = _median_ignoring_nan(np.sort(adjusted, axis=0), count)
+    # Without a usable slope, keep the raw edge level.
     model_edge = cast(
         npt.NDArray[np.floating],
         np.where(
-            positive & np.isfinite(model_edge) & (model_edge > 0),
+            positive & has_slope & np.isfinite(model_edge) & (model_edge > 0),
             model_edge,
             edge_y,
         ),
     )
-
-    # Evaluate the power law only where it is well-defined: positive fitted
-    # edge, finite slope, and positive target wavelength.
-    usable = positive & np.isfinite(slope) & (model_edge > 0)
+    effective_slope = cast(
+        npt.NDArray[np.floating],
+        np.where(has_slope, slope, 0.),
+    )
+    usable = positive & (model_edge > 0)
     positive_target = x_new_f > 0
 
     # Perf: when every pixel and target is usable, evaluate the tail directly
@@ -243,7 +291,7 @@ def _power_law_tail(
             np.log(x_new_f / edge_x).reshape((-1, *extra)),
         )
         with np.errstate(over='ignore', invalid='ignore'):
-            values = model_edge[np.newaxis, ...] * np.exp(slope[np.newaxis, ...] * delta)
+            values = model_edge[np.newaxis, ...] * np.exp(effective_slope[np.newaxis, ...] * delta)
         if np.all(np.isfinite(values)):
             if slope_std is None:
                 return values, None, model_edge
@@ -251,11 +299,10 @@ def _power_law_tail(
             return values, slope_std_b, model_edge
 
     safe_edge = cast(npt.NDArray[np.floating], np.where(positive, model_edge, 1.))
-    safe_slope = cast(npt.NDArray[np.floating], np.where(np.isfinite(slope), slope, 0.))
     safe_x_new = np.where(positive_target, x_new_f, edge_x)
     delta = cast(npt.NDArray[np.floating], np.log(safe_x_new / edge_x).reshape((-1, *extra)))
     with np.errstate(over='ignore', invalid='ignore'):
-        values = safe_edge * np.exp(safe_slope[np.newaxis, ...] * delta)
+        values = safe_edge * np.exp(effective_slope[np.newaxis, ...] * delta)
 
     # Overflowed values and non-positive targets are not physical tail points.
     valid = usable[np.newaxis, ...] & positive_target.reshape((-1, *extra))
@@ -325,7 +372,9 @@ def extrapolate(
     y: npt.NDArray[np.floating],
     y_std: npt.NDArray[np.floating] | None,
     x_new: npt.NDArray[np.integer | np.floating],
-    step: int
+    step: int,
+    *,
+    slope_bounds: SlopeBounds | None = None
 ) -> tuple[npt.NDArray[np.integer], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -335,7 +384,9 @@ def extrapolate(
     y: npt.NDArray[np.floating],
     y_std: npt.NDArray[np.floating] | None,
     x_new: npt.NDArray[np.integer | np.floating],
-    step: int
+    step: int,
+    *,
+    slope_bounds: SlopeBounds | None = None
 ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -345,7 +396,9 @@ def extrapolate(
     y: npt.NDArray[np.floating],
     y_std: npt.NDArray[np.floating] | None,
     x_new: npt.NDArray[np.integer | np.floating],
-    step: int
+    step: int,
+    *,
+    slope_bounds: SlopeBounds | None = None
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -354,7 +407,9 @@ def extrapolate(
     y: npt.NDArray[np.floating],
     y_std: npt.NDArray[np.floating] | None,
     x_new: npt.NDArray[np.integer | np.floating],
-    step: int
+    step: int,
+    *,
+    slope_bounds: SlopeBounds | None = None
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     """
     Extends a curve to cover `x_new` with a log-log power law on each positive
@@ -363,18 +418,44 @@ def extrapolate(
     point is continued as a constant.
 
     A zero edge pixel stays zero with zero uncertainty (most likely it is a
-    filter profile). A non-positive edge is continued as a constant. For a
-    positive edge, the tail follows a robust log-log line fitted to the edge
-    window and its uncertainty includes the relative edge error and the slope
-    term. The line is evaluated at the data edge, so one outlying edge sample
-    does not set the starting level of the tail.
+    filter profile). A non-positive edge keeps the local `interpolate()`
+    fallback. For a positive edge, the tail follows a robust log-log line
+    fitted to the edge window and its uncertainty includes the relative edge
+    error and the slope term. The line is evaluated at the data edge, so one
+    outlying edge sample does not set the starting level of the tail.
+
+    A positive edge without a usable positive slope pair is continued as a
+    constant at the edge value.
 
     The slope term is a model uncertainty of the power-law tail, not a
     measurement error: it is added even when the input standard deviation is
     zero. A zero `y_std` array therefore stays a valid `Uncertainty` object; it
     is never silently replaced with `None`. Only an input `y_std` of `None`
     means that no uncertainty is tracked at all.
+
+    `slope_bounds` optionally clips the robust log-log edge slope to a
+    `(minimum, maximum)` range. `None` (the default) uses the process-wide
+    `Config.extrapolation_slope_bounds` setting; a tuple overrides it for this
+    call. The endpoints may be infinite: a `-inf` minimum or `+inf` maximum
+    leaves that side unbounded, so `(-inf, inf)` explicitly disables bounds
+    for a call even when `Config.extrapolation_slope_bounds` is set. Bounds
+    clip only the fitted slope and do not change the fallback for an edge
+    without a usable positive slope. They act as a physical prior on the point
+    estimate: the reported slope uncertainty remains that of the unclipped
+    estimator.
+
+    Bounds target noisy positive edges where a slope is estimated: on a 5 nm
+    grid the optical samples differ by only about 1% in wavelength, so low-SNR
+    or background-subtracted data can produce extreme pairwise slopes. They are
+    most useful for dark-field and weak-source cubes (for example `(-5., 10.)`
+    for optical data); smooth high-SNR spectra and exact power laws rarely
+    reach the bounds, so the default `None` is usually sufficient. A positive
+    edge without a usable positive slope pair already falls back to a constant
+    and is unaffected by the bounds.
     """
+    resolved_bounds = _validate_slope_bounds(
+        Config.extrapolation_slope_bounds if slope_bounds is None else slope_bounds
+    )
     x = np.asarray(x)
     y = np.asarray(y)
     spatial_shape = y.shape[1:]  # (,) for 1D; (n,) for 2D; (w, h) for 3D
@@ -402,7 +483,9 @@ def extrapolate(
     ) -> None:
         """ Appends one extrapolated edge block and its uncertainty. """
         y_tail, slope_std, model_edge = _power_law_tail(
-            x, y, x_tail, side, with_error=y_std is not None
+            x, y, x_tail, side,
+            with_error=y_std is not None,
+            resolved_slope_bounds=resolved_bounds,
         )
         x_blocks.append(x_tail)
         y_blocks.append(y_tail)
