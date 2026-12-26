@@ -31,20 +31,15 @@ class Config:
     temporary value.
     """
 
-    # Physical bounds for the robust log-log slope used when extrapolating a
-    # spectral edge. None keeps the unbounded estimator. A tuple (minimum,
-    # maximum) clips the fitted slope; for example (-5., 10.) prevents noisy
-    # short-wavelength edges from producing a power law that grows
-    # unrealistically towards shorter wavelengths. The endpoints may be
-    # infinite: -inf minimum or +inf maximum leaves that side unbounded.
-    # This is a physical prior on the point estimate only: the reported slope
-    # uncertainty is still measured around the unclipped median.
-    # The bounds are most useful for noisy positive edges where a slope is
-    # estimated; a sparse positive edge without a usable slope pair already
-    # falls back to a constant and is unaffected by this setting.
-    # Read dynamically on every extrapolation call; use Config.override() for
-    # temporary changes. Passing a tuple directly to extrapolate() overrides
-    # the setting for one call, including (-inf, inf) to disable bounds.
+    # Physical bounds (minimum, maximum) for the robust log-log edge slope.
+    # None disables clipping; outer -inf/+inf leave that side unbounded.
+    # For example, (-5., 10.) prevents noisy short-wavelength edges from
+    # growing unrealistically. The bounds are a prior on the point estimate
+    # only: the slope uncertainty stays that of the unclipped median, and
+    # edges without a usable slope pair still fall back to a constant.
+    # Read dynamically; use Config.override() for temporary changes. In
+    # extrapolate(), omitting the argument or passing ... uses this setting,
+    # None disables bounds for one call, and a tuple overrides for one call.
     extrapolation_slope_bounds: tuple[float, float] | None = None
 
     # Processing spectral cubes to generate images requires a significant amount of RAM.

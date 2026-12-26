@@ -187,21 +187,21 @@ class TestSlopeBounds:
         requested = np.array([355, 480], dtype=np.int64)
         with Config.override(extrapolation_slope_bounds=(-5., 10.)):
             x_config, y_config, _ = extrapolate(nm, values, None, requested, 5)
+            x_ellipsis, y_ellipsis, _ = extrapolate(
+                nm, values, None, requested, 5, slope_bounds=...
+            )
             x_none, y_none, _ = extrapolate(
                 nm, values, None, requested, 5, slope_bounds=None
             )
             x_explicit, y_explicit, _ = extrapolate(
                 nm, values, None, requested, 5, slope_bounds=(0., 2.)
             )
-            x_unbounded, y_unbounded, _ = extrapolate(
-                nm, values, None, requested, 5, slope_bounds=(-np.inf, np.inf)
-            )
         assert Config.extrapolation_slope_bounds == original
         x_default, y_default, _ = extrapolate(nm, values, None, requested, 5)
         assert _edge_slope(x_config, y_config, 355, 475) == pytest.approx(10., rel=1e-12)
-        assert _edge_slope(x_none, y_none, 355, 475) == pytest.approx(10., rel=1e-12)
+        assert _edge_slope(x_ellipsis, y_ellipsis, 355, 475) == pytest.approx(10., rel=1e-12)
+        assert _edge_slope(x_none, y_none, 355, 475) == pytest.approx(30., rel=1e-12)
         assert _edge_slope(x_explicit, y_explicit, 355, 475) == pytest.approx(2., rel=1e-12)
-        assert _edge_slope(x_unbounded, y_unbounded, 355, 475) == pytest.approx(30., rel=1e-12)
         assert _edge_slope(x_default, y_default, 355, 475) == pytest.approx(30., rel=1e-12)
 
     def test_one_sided_infinite_bounds(self) -> None:

@@ -3,6 +3,7 @@ Robust log-log extrapolation of spectral edges.
 """
 
 from math import inf, isfinite
+from types import EllipsisType
 from typing import Literal, cast, overload
 
 import numpy as np
@@ -12,6 +13,7 @@ from .config import Config
 from .interpolation import interpolate
 
 SlopeBounds = tuple[float, float]
+SlopeBoundsOption = SlopeBounds | None | EllipsisType
 
 
 def _validate_slope_bounds(
@@ -374,7 +376,7 @@ def extrapolate(
     x_new: npt.NDArray[np.integer | np.floating],
     step: int,
     *,
-    slope_bounds: SlopeBounds | None = None
+    slope_bounds: SlopeBoundsOption = ...
 ) -> tuple[npt.NDArray[np.integer], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -386,7 +388,7 @@ def extrapolate(
     x_new: npt.NDArray[np.integer | np.floating],
     step: int,
     *,
-    slope_bounds: SlopeBounds | None = None
+    slope_bounds: SlopeBoundsOption = ...
 ) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -398,7 +400,7 @@ def extrapolate(
     x_new: npt.NDArray[np.integer | np.floating],
     step: int,
     *,
-    slope_bounds: SlopeBounds | None = None
+    slope_bounds: SlopeBoundsOption = ...
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     ...
 
@@ -409,7 +411,7 @@ def extrapolate(
     x_new: npt.NDArray[np.integer | np.floating],
     step: int,
     *,
-    slope_bounds: SlopeBounds | None = None
+    slope_bounds: SlopeBoundsOption = ...
 ) -> tuple[npt.NDArray[np.integer | np.floating], npt.NDArray[np.floating], npt.NDArray[np.floating] | None]:
     """
     Extends a curve to cover `x_new` with a log-log power law on each positive
@@ -434,27 +436,23 @@ def extrapolate(
     means that no uncertainty is tracked at all.
 
     `slope_bounds` optionally clips the robust log-log edge slope to a
-    `(minimum, maximum)` range. `None` (the default) uses the process-wide
-    `Config.extrapolation_slope_bounds` setting; a tuple overrides it for this
-    call. The endpoints may be infinite: a `-inf` minimum or `+inf` maximum
-    leaves that side unbounded, so `(-inf, inf)` explicitly disables bounds
-    for a call even when `Config.extrapolation_slope_bounds` is set. Bounds
-    clip only the fitted slope and do not change the fallback for an edge
-    without a usable positive slope. They act as a physical prior on the point
-    estimate: the reported slope uncertainty remains that of the unclipped
-    estimator.
+    `(minimum, maximum)` range. Omitting it or passing `...` uses
+    `Config.extrapolation_slope_bounds`; `None` disables bounds for this call;
+    a tuple overrides the setting. Endpoints may be infinite, leaving that side
+    unbounded. The bounds are a physical prior on the point estimate only: the
+    reported slope uncertainty remains that of the unclipped estimator. They do
+    not affect edges without a usable positive slope pair, which already fall
+    back to a constant.
 
-    Bounds target noisy positive edges where a slope is estimated: on a 5 nm
-    grid the optical samples differ by only about 1% in wavelength, so low-SNR
-    or background-subtracted data can produce extreme pairwise slopes. They are
-    most useful for dark-field and weak-source cubes (for example `(-5., 10.)`
-    for optical data); smooth high-SNR spectra and exact power laws rarely
-    reach the bounds, so the default `None` is usually sufficient. A positive
-    edge without a usable positive slope pair already falls back to a constant
-    and is unaffected by the bounds.
+    Bounds target noisy positive edges: on a 5 nm grid the optical samples
+    differ by only about 1% in wavelength, so low-SNR or background-subtracted
+    data can produce extreme pairwise slopes. They are most useful for
+    dark-field and weak-source cubes (for example `(-5., 10.)` for optical
+    data), while smooth high-SNR spectra and exact power laws rarely reach
+    them.
     """
     resolved_bounds = _validate_slope_bounds(
-        Config.extrapolation_slope_bounds if slope_bounds is None else slope_bounds
+        Config.extrapolation_slope_bounds if slope_bounds is ... else slope_bounds
     )
     x = np.asarray(x)
     y = np.asarray(y)
