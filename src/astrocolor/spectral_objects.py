@@ -337,6 +337,14 @@ class SpectralObject(SpectralAxisObject):
     Internal parent class for Spectrum (1D), SpectralSet (2D) and SpectralCube (3D).
     The first index of the "brightness" array iterates over the spectral axis.
 
+    Non-finite `spectral_dist` values are removed with a
+    `NonFiniteValuesWarning`: for `Spectrum` the affected points are dropped
+    together with their wavelengths and uncertainty, and for `SpectralSet` and
+    `SpectralCube` only fully non-finite spectral slices are dropped, while
+    remaining non-finite values are replaced with zeros. Resampling then fills
+    interior gaps on the 5 nm grid linearly, shortens the range at an affected
+    edge, and leaves a stub when no points remain.
+
     Attributes:
     - `wavelength_nm` (NDArray): spectral axis, list of wavelengths in nanometers on a uniform grid
     - `spectral_dist` (NDArray): array of "brightness" in energy density units (not a photon counter)
@@ -432,10 +440,6 @@ class SpectralObject(SpectralAxisObject):
         sd: npt.NDArray[np.floating] = np.array(spectral_dist, dtype=spectral_dist_dtype)
         if self.ndim != sd.ndim:
             raise InconsistentDimensionError(self.ndim, sd.ndim, name)
-        non_finite = ~np.isfinite(sd)
-        if np.any(non_finite):
-            sd[non_finite] = 0.
-            non_finite_values_warning('spectral_dist', name)
         # Spectral axis check
         nm: npt.NDArray[np.integer | np.floating] = np.array(wavelength_nm) # numpy decides int or float
         if nm.ndim != 1:
@@ -456,6 +460,41 @@ class SpectralObject(SpectralAxisObject):
             uncertainty_obj = None
         else:
             uncertainty_obj = Uncertainty.from_input(uncertainty, sd.shape, name)
+        # Non-finite brightness cannot be recovered. For a single spectrum the
+        # affected points are removed; for sets and cubes a spectral slice is
+        # removed only when all its spatial values are non-finite.
+        non_finite = ~np.isfinite(sd)
+        if np.any(non_finite):
+            if self.ndim == 1:
+                remove_slices = non_finite
+            else:
+                remove_slices = np.all(
+                    non_finite, axis=tuple(range(1, self.ndim))
+                )
+            has_removed = bool(np.any(remove_slices))
+            if has_removed:
+                keep = ~remove_slices
+                nm = nm[keep]
+                sd = sd[keep]
+                if uncertainty_obj is not None:
+                    uncertainty_obj = uncertainty_obj.select(keep)
+                non_finite = non_finite[keep]
+            has_replaced = bool(np.any(non_finite))
+            if has_replaced:
+                sd[non_finite] = 0.
+            if has_removed and has_replaced:
+                action = (
+                    'removed where an entire spectral slice was non-finite '
+                    'and replaced with zeros elsewhere'
+                )
+            elif has_removed:
+                action = 'removed'
+            else:
+                action = 'replaced with zeros'
+            non_finite_values_warning('spectral_dist', name, action)
+            if sd.size == 0:
+                self._set_stub(sd.shape[1:], name)
+                return None
         # Non-finite wavelengths cannot be recovered, so the affected points are removed.
         finite_nm = np.isfinite(nm)
         if not np.all(finite_nm):
@@ -919,6 +958,9 @@ class SpectralObject(SpectralAxisObject):
 
         Make sure you use the rectangle method for integration,
         otherwise the intensity would not conserve.
+
+        Non-finite `intensity` values are replaced with zeros after a
+        `NonFiniteValuesWarning`.
         """
         name = f'{wavelength} nm'
         # Spatial axis check

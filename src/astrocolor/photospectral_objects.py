@@ -74,6 +74,10 @@ class PhotospectralObject(SpectralAxisObject):
         name: object = None
     ) -> None:
         """
+        Non-finite `spectral_dist` values are replaced with zeros after a
+        `NonFiniteValuesWarning`; removing them would break alignment with
+        `filter_set`.
+
         Args:
         - `filter_set` (FilterSet): instance of the class storing filter profiles
         - `spectral_dist` (ArrayLike): array of "brightness" in energy density units (not a photon counter)

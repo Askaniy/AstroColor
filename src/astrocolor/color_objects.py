@@ -18,8 +18,8 @@ system.
 when the input values are transfer-encoded; they are decoded immediately.
 
 Non-finite values carry no color information. They are replaced with zeros and
-reported with `NonFiniteValuesWarning`, matching the behavior of spectral
-objects; the uncertainty is validated independently.
+reported with `NonFiniteValuesWarning`, because the three color channels cannot
+be removed; the uncertainty is validated independently.
 """
 
 from copy import copy, deepcopy
@@ -177,8 +177,7 @@ class ColorObject[DimensionallyCorrectType: SpectralObject | PhotospectralObject
         values = np.array(spectral_dist, dtype=np.float64)
         if values.ndim == 0 or values.shape[0] != 3:
             raise InvalidColorChannelsError(values.shape, name)
-        # Non-finite inputs are treated like in `SpectralObject`: warn and
-        # replace them, so NaN does not leak into color conversion or display.
+        # Non-finite color channels cannot be removed, so warn and replace them.
         values = _replace_non_finite_values(values, name)
         uncertainty_obj = (
             None if uncertainty is None

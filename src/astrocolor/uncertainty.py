@@ -344,7 +344,12 @@ class Uncertainty:
         data_shape: tuple[int, ...] | None = None,
         name: object = None
     ) -> Self:
-        """ Creates an uncertainty from standard deviations `(n, *spatial)`. """
+        """
+        Creates an uncertainty from standard deviations `(n, *spatial)`.
+
+        Non-finite standard deviations are replaced with zeros after a
+        `NonFiniteValuesWarning`.
+        """
         std = np.array(standard_deviation, dtype=np.float64)
         if data_shape is None:
             data_shape = std.shape

@@ -77,7 +77,7 @@ class FilterObject(SpectralObject):
         """
         Rejects non-finite throughput before the generic spectral sanitizer runs.
 
-        `SpectralObject` replaces non-finite brightness with zeros and warns,
+        `SpectralObject` removes or zeroes non-finite brightness and warns,
         which is acceptable for measured spectra but not for a transmission
         profile: a hole in a filter silently changes every photometric result.
         """

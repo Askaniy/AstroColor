@@ -847,16 +847,82 @@ class TestAgglomeration:
 
 class TestNonFiniteValues:
 
-    def test_non_finite_spectral_dist_is_replaced_with_zero(self):
-        nm = np.arange(500., 541., 5.)
+    def test_non_finite_spectral_dist_is_removed(self):
+        nm = np.arange(500., 521., 5.)
         sd = np.arange(1., nm.size + 1.)
-        sd[[2, 4, 6]] = [np.nan, np.inf, -np.inf]
+        std = np.full(nm.size, 0.1)
+        sd[[0, -1]] = [np.nan, -np.inf]
+        std[[0, -1]] = 9.
 
-        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist'):
-            spectrum = ac.Spectrum(nm, sd, name='test')
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed'):
+            spectrum = ac.Spectrum(nm, sd, std, name='test')
 
-        np.testing.assert_array_equal(spectrum.spectral_dist[[2, 4, 6]], 0.)
-        np.testing.assert_allclose(np.delete(spectrum.spectral_dist, [2, 4, 6]), np.delete(sd, [2, 4, 6]))
+        np.testing.assert_array_equal(spectrum.wavelength_nm, nm[1:-1])
+        np.testing.assert_allclose(spectrum.spectral_dist, [2., 3., 4.])
+        assert spectrum.standard_deviation is not None
+        np.testing.assert_allclose(spectrum.standard_deviation, 0.1)
+
+    def test_non_finite_interior_point_is_not_replaced_with_zero(self):
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed'):
+            spectrum = ac.Spectrum([500, 505, 510, 515], [1., np.nan, 3., 4.])
+
+        np.testing.assert_allclose(spectrum.spectral_dist, [1., 2., 3., 4.])
+
+    def test_all_non_finite_spectral_dist_creates_stub(self):
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed'):
+            spectrum = ac.Spectrum([500, 505], [np.nan, np.inf], name='test')
+
+        np.testing.assert_array_equal(spectrum.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectrum.spectral_dist, [0.])
+
+    def test_fully_non_finite_spectral_set_slice_is_removed(self):
+        nm = np.arange(500., 521., 5.)
+        values = np.arange(1., 16., dtype=float).reshape(5, 3)
+        values[-1, :] = np.nan
+
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed'):
+            spectral_set = ac.SpectralSet(nm, values, name='test')
+
+        np.testing.assert_array_equal(spectral_set.wavelength_nm, nm[:-1])
+        np.testing.assert_allclose(spectral_set.spectral_dist, values[:-1])
+
+    def test_partially_non_finite_spectral_set_values_are_replaced(self):
+        nm = np.arange(500., 516., 5.)
+        values = np.ones((4, 3))
+        values[1, 0] = np.nan
+        values[2, :2] = [np.inf, -np.inf]
+        expected = np.where(np.isfinite(values), values, 0.)
+
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*replaced with zeros'):
+            spectral_set = ac.SpectralSet(nm, values, name='test')
+
+        assert spectral_set.wavelength_nm.size == 4
+        np.testing.assert_array_equal(spectral_set.spectral_dist, expected)
+
+    def test_non_finite_spectral_cube_keeps_shape_and_orientation(self):
+        nm = np.arange(500., 526., 5.)
+        values = np.arange(1., 25., dtype=float).reshape(6, 2, 2)
+        values[0, :, :] = np.inf
+        values[3, 1, 0] = np.nan
+        expected = values[1:].copy()
+        expected[2, 1, 0] = 0.
+
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed') as record:
+            cube = ac.SpectralCube(nm, values, name='test')
+
+        assert len(record) == 1
+        assert 'replaced with zeros' in str(record[0].message)
+        assert cube.spectral_dist.shape == (5, 2, 2)
+        np.testing.assert_array_equal(cube.wavelength_nm, nm[1:])
+        np.testing.assert_array_equal(cube.spectral_dist, expected)
+
+    def test_all_non_finite_spectral_set_slices_create_stub(self):
+        with pytest.warns(NonFiniteValuesWarning, match='spectral_dist.*removed'):
+            spectral_set = ac.SpectralSet([500, 505], np.full((2, 3), np.nan))
+
+        assert spectral_set.spectral_dist.shape == (1, 3)
+        np.testing.assert_array_equal(spectral_set.wavelength_nm, [555])
+        np.testing.assert_array_equal(spectral_set.spectral_dist, np.zeros((1, 3)))
 
     def test_non_finite_wavelengths_are_removed(self):
         nm = np.array([500., np.nan, 510., np.inf, 520.])
