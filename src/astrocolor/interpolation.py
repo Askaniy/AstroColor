@@ -255,7 +255,7 @@ def interpolate(
     x_new_f = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
     if x_f.size < 2:
         raise ValueError('x must contain at least 2 elements for interpolation')
-    positive_x = bool(np.min(x_f) > 0) and bool(np.all(x_new_f > 0))
+    positive_x = np.min(x_f) > 0 and np.all(x_new_f > 0)
     if not positive_x:
         return _interpolate_with_weights(x_f, y_f, x_new_f)
 
@@ -264,7 +264,7 @@ def interpolate(
     # a whole cube through the slower weight path when a single pixel is zero.
     spatial_shape = y_f.shape[1:]
     if not spatial_shape:
-        if bool(np.min(y_f) > 0):
+        if np.min(y_f) > 0:
             return _interpolate_positive(x_f, y_f, x_new_f)
         return _interpolate_with_weights(x_f, y_f, x_new_f)
     flat = y_f.reshape(cast(int, y_f.shape[0]), -1)

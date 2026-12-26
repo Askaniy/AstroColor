@@ -630,6 +630,105 @@ class TestLogLogResampling:
         assert result.wavelength_nm[0] == 400
 
 
+class TestOnGridShortcuts:
+    """ Linear shortcuts for spectra sampled on multiples of 5 nm. """
+
+    def test_hamster_10nm_grid_uses_linear_midpoints(self):
+        nm = np.array([400., 410., 420., 430.])
+        values = np.array([1., 4., 16., 64.])
+
+        spectrum = ac.Spectrum(nm, values)
+
+        np.testing.assert_array_equal(spectrum.wavelength_nm, np.arange(400, 431, 5))
+        np.testing.assert_allclose(
+            spectrum.spectral_dist,
+            [1., 2.5, 4., 10., 16., 40., 64.],
+        )
+
+    def test_hamster_grid_supports_spatial_axes(self):
+        nm = np.array([400., 410., 420.])
+        values = np.array([[1., 10.], [3., 30.], [6., 60.]])
+
+        spectral_set = ac.SpectralSet(nm, values)
+
+        np.testing.assert_allclose(
+            spectral_set.spectral_dist,
+            [[1., 10.], [2., 20.], [3., 30.], [4.5, 45.], [6., 60.]],
+        )
+
+    def test_hamster_grid_propagates_uncertainty_linearly(self):
+        nm = np.array([400., 410., 420.])
+        values = np.array([1., 3., 6.])
+        std = np.array([0.1, 0.2, 0.3])
+
+        spectrum = ac.Spectrum(nm, values, std)
+
+        operator = np.array([
+            [1., 0., 0.],
+            [0.5, 0.5, 0.],
+            [0., 1., 0.],
+            [0., 0.5, 0.5],
+            [0., 0., 1.],
+        ])
+        expected_covariance = operator @ np.diag(std**2) @ operator.T
+        assert spectrum.covariance_matrix is not None
+        np.testing.assert_allclose(spectrum.covariance_matrix, expected_covariance)
+
+    def test_hamster_shortcut_requires_aligned_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError('HAMSTER shortcut requires 5 nm alignment')
+
+        monkeypatch.setattr(ac.Spectrum, '_resample_hamster', fail)
+        spectrum = ac.Spectrum([401., 411., 421.], [1., 4., 16.])
+
+        assert spectrum.wavelength_nm[0] == 400
+        assert spectrum.wavelength_nm[-1] == 425
+
+    def test_muse_gapped_grid_fills_each_gap_linearly(self):
+        nm = np.array([400., 405., 410., 420., 435., 440.])
+        values = np.array([0., 1., 2., 8., 23., 24.])
+
+        spectrum = ac.Spectrum(nm, values)
+
+        np.testing.assert_array_equal(spectrum.wavelength_nm, np.arange(400, 441, 5))
+        np.testing.assert_allclose(
+            spectrum.spectral_dist,
+            [0., 1., 2., 5., 8., 13., 18., 23., 24.],
+        )
+
+    def test_muse_shortcut_requires_all_points_on_grid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError('MUSE shortcut requires 5 nm aligned points')
+
+        monkeypatch.setattr(ac.Spectrum, '_resample_on_grid_gaps', fail)
+        spectrum = ac.Spectrum([400., 405., 410., 420., 430.5], [1., 2., 3., 4., 5.])
+
+        assert spectrum.wavelength_nm[0] == 400
+        assert spectrum.wavelength_nm[-1] == 435
+
+    def test_muse_gapped_grid_propagates_uncertainty_linearly(self):
+        nm = np.array([400., 405., 415., 420.])
+        values = np.array([1., 2., 4., 5.])
+        std = np.array([0.1, 0.2, 0.4, 0.5])
+
+        spectrum = ac.Spectrum(nm, values, std)
+
+        operator = np.array([
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0.5, 0.5, 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ])
+        expected_covariance = operator @ np.diag(std**2) @ operator.T
+        assert spectrum.covariance_matrix is not None
+        np.testing.assert_allclose(spectrum.covariance_matrix, expected_covariance)
+
+
 class TestAgglomeration:
     """ Weighted merging of short spectral segments. """
 

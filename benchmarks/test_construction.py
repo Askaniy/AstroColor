@@ -99,6 +99,31 @@ def nm_loose_large() -> npt.NDArray[np.floating]:
 
 
 @pytest.fixture(scope='session')
+def nm_hamster() -> npt.NDArray[np.floating]:
+    return np.arange(400., 701., 10.)
+
+
+@pytest.fixture(scope='session')
+def hamster_cube(nm_hamster: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    values = np.linspace(1., 2., nm_hamster.size)
+    cube = np.repeat(values[:, np.newaxis, np.newaxis], 50, axis=1)
+    return np.repeat(cube, 50, axis=2)
+
+
+@pytest.fixture(scope='session')
+def nm_muse() -> npt.NDArray[np.floating]:
+    full_grid = np.arange(400., 701., 5.)
+    return np.delete(full_grid, [5, 6, 20, 21, 22, 40, 41])
+
+
+@pytest.fixture(scope='session')
+def muse_cube(nm_muse: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+    values = np.linspace(1., 2., nm_muse.size)
+    cube = np.repeat(values[:, np.newaxis, np.newaxis], 50, axis=1)
+    return np.repeat(cube, 50, axis=2)
+
+
+@pytest.fixture(scope='session')
 def emission_lines() -> npt.NDArray[np.floating]:
     return np.linspace(400., 700., 200)
 
@@ -261,6 +286,22 @@ def test_spectrum_construction_from_large_loose_grid_with_uncertainty(
     loose_large_std: npt.NDArray[np.floating],
 ) -> None:
     benchmark(ac.Spectrum, nm_loose_large, loose_large_values, loose_large_std)
+
+
+def test_spectral_cube_construction_from_hamster_grid(
+    benchmark: BenchmarkFixture,
+    nm_hamster: npt.NDArray[np.floating],
+    hamster_cube: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.SpectralCube, nm_hamster, hamster_cube)
+
+
+def test_spectral_cube_construction_from_muse_gapped_grid(
+    benchmark: BenchmarkFixture,
+    nm_muse: npt.NDArray[np.floating],
+    muse_cube: npt.NDArray[np.floating],
+) -> None:
+    benchmark(ac.SpectralCube, nm_muse, muse_cube)
 
 
 def test_emission_cube_construction(
