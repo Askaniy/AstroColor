@@ -30,9 +30,9 @@ def interpolate_linear(
     `x` must be sorted and strictly increasing; duplicate wavelengths are
     rejected because they make the interpolation segment ambiguous.
     """
-    x = np.asarray(x)
+    x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y)
-    x_new = np.atleast_1d(np.asarray(x_new))
+    x_new = np.atleast_1d(np.asarray(x_new, dtype=np.float64))
     len_x = x.size
     if len_x < 2:
         raise ValueError('x must contain at least 2 elements for interpolation')

@@ -57,6 +57,14 @@ class TestInterpolateLinear:
         np.testing.assert_allclose(y_lin[0], y[0] + slope_first * (-1.0 - x[0]))  # pyright: ignore[reportAny]
         np.testing.assert_allclose(y_lin[2], y[-1] + slope_last * (3.5 - x[-1]))  # pyright: ignore[reportAny]
 
+    def test_linear_extrapolation_unsigned_wavelengths(self) -> None:
+        """ The offset below the first wavelength must stay negative. """
+        x = np.array([500, 600], dtype=np.uint16)
+        y = np.array([1., 2.])
+        x_new = np.array([450, 550, 650], dtype=np.uint16)
+
+        np.testing.assert_allclose(interpolate_linear(x, y, x_new), [0.5, 1.5, 2.5])
+
     # Multidimensional y: 2D array with nearest extrapolation
     def test_multidim_2d_nearest(self):
         x = np.array([0.0, 1.0, 2.0, 3.0])
